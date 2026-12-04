@@ -387,7 +387,20 @@ pub fn normalize_opencode_export_message(record: &Value) -> Option<Value> {
         .or_else(|| record.get("type").and_then(|v| v.as_str()))
         .is_some()
     {
-        return Some(record.clone());
+        // OpenCode V2 messages keep the timestamp at `time.created` (ms), not
+        // `info.time.created`. Lift it so both shapes share one RFC3339 path.
+        let mut flat = record.clone();
+        if flat.get("timestamp").is_none()
+            && let Some(ms) = record
+                .get("time")
+                .and_then(|t| t.get("created"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)))
+            && let Some(rfc) = unix_ms_to_rfc3339(ms)
+            && let Some(obj) = flat.as_object_mut()
+        {
+            obj.insert("timestamp".to_string(), Value::String(rfc));
+        }
+        return Some(flat);
     }
 
     // Nested live export: `{ info: { role, id, time… }, parts }`
@@ -441,10 +454,16 @@ pub fn filter_opencode_message(record: &Value) -> Option<IngestableTurn> {
 
     match role {
         "user" | "assistant" => {
+            // V2 user messages carry top-level `text`; assistant messages carry
+            // `content` parts. V1 nested exports use `parts`. All three converge.
             let text = if let Some(parts) = flat.get("parts").and_then(|v| v.as_array()) {
                 extract_text_from_opencode_parts(parts)
+            } else if let Some(content) = flat.get("content") {
+                extract_text_from_json_content(content)
             } else {
-                flat.get("content").and_then(extract_text_from_json_content)
+                flat.get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
             }?;
             let text = if role == "user" {
                 extract_user_text(&text)
@@ -1242,6 +1261,67 @@ mod tests {
             "expected RFC3339: {:?}",
             turns[0].turn.source_ts
         );
+    }
+
+    #[test]
+    fn filter_opencode__v2_user_and_assistant__kept_with_timestamp() {
+        // T375: OpenCode 2.x export shape (`type`, top-level `text`, `content` parts).
+        let doc = json!({
+            "info": {"id": "ses_v2", "directory": "C:\\dev\\x"},
+            "messages": [
+                {
+                    "id": "msg_u",
+                    "time": {"created": 1_700_000_000_000_i64},
+                    "type": "user",
+                    "text": "hello v2"
+                },
+                {
+                    "id": "msg_a",
+                    "time": {"created": 1_700_000_001_000_i64},
+                    "type": "assistant",
+                    "agent": "build",
+                    "model": {"providerID": "p", "id": "m"},
+                    "content": [
+                        {"type": "reasoning", "text": "hidden chain"},
+                        {"type": "tool", "name": "read", "state": {"status": "completed"}},
+                        {"type": "text", "text": "final answer"}
+                    ]
+                }
+            ]
+        });
+        let turns = filter_opencode_export(&doc);
+        assert_eq!(turns.len(), 2, "turns: {turns:?}");
+        assert_eq!(turns[0].turn.role, IngestRole::User);
+        assert_eq!(turns[0].turn.content, "hello v2");
+        assert_eq!(turns[0].msg_id.as_deref(), Some("msg_u"));
+        assert_eq!(turns[1].turn.role, IngestRole::Assistant);
+        assert_eq!(turns[1].turn.content, "final answer");
+        assert!(!turns[1].turn.content.contains("hidden"));
+        assert!(!turns[1].turn.content.contains("read"));
+        assert!(
+            turns[0]
+                .turn
+                .source_ts
+                .as_deref()
+                .is_some_and(|s| s.ends_with('Z') && s.contains('T')),
+            "expected RFC3339 from time.created: {:?}",
+            turns[0].turn.source_ts
+        );
+    }
+
+    #[test]
+    fn filter_opencode__v2_synthetic_and_system__dropped() {
+        // T375: V2 non-conversation message types stay out of the vault.
+        let doc = json!({
+            "messages": [
+                {"id": "m1", "time": {"created": 1}, "type": "synthetic", "text": "synthetic chrome"},
+                {"id": "m2", "time": {"created": 2}, "type": "system", "text": "system prompt"},
+                {"id": "m3", "time": {"created": 3}, "type": "user", "text": "keep me"}
+            ]
+        });
+        let turns = filter_opencode_export(&doc);
+        assert_eq!(turns.len(), 1, "turns: {turns:?}");
+        assert_eq!(turns[0].turn.content, "keep me");
     }
 
     #[test]

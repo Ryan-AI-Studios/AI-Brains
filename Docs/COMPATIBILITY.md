@@ -77,7 +77,7 @@ Vault storage uses **SQLCipher page-level encryption** (T187: workspace `rusqlit
 - Legacy plain SQLite vaults fail with `LegacyPlaintextVault` and a migrate hint; operators convert with `ai-brains vault encrypt` (`sqlcipher_export`, not Online Backup).
 - All-zero keys are refused unless `AI_BRAINS_ALLOW_ZERO_KEY=1` (tests/legacy only).
 - `PRAGMA cipher_compatibility = 4`; do **not** set `cipher_plaintext_header_size` (full header encrypted).
-- Observed `PRAGMA cipher_version` (2026-08-25 Windows MSVC EDT / `bundled-sqlcipher-vendored-openssl` / rusqlite **0.40.2**): **`4.14.0 community`** (unit smoke T187-V-01; prior 2026-08-02 observation was `4.10.0 community` under rusqlite 0.39.0 — see `conductor/tracks/trackT187-sqlcipher-page-encryption/cipher_version.txt`). Re-probe after toolchain upgrades.
+- Observed `PRAGMA cipher_version` (2026-12-04 Windows MSVC EDT / `bundled-sqlcipher-vendored-openssl` / rusqlite **0.43.0** / `sqlcipher-src` **4.20.0**): **`4.20.0 community`**. Prior observations: `4.14.0 community` under rusqlite 0.40.2 (2026-08-25), `4.10.0 community` under rusqlite 0.39.0 (2026-08-02). Existing 4.x vaults open unchanged (`cipher_compatibility = 4`); re-probe after toolchain upgrades.
 - **Not** FIPS validated; **not** NIST SP 800-88 Purge/Destroy. Page key bound to DataKey via `SqlCipherKey::from_data_key`; ceremony rotation is **T189 / ADR-0020** (`vault rotate-datakey`).
 
 See `Docs/Deviations.md` §1 (resolved by T187).

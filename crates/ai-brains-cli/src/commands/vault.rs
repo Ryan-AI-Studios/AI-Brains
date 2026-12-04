@@ -33,6 +33,257 @@ Update env/profile/.env to the NEW key before any other vault command. \
 The old key cannot open the rotated vault.";
 
 // ---------------------------------------------------------------------------
+// vault rebuild (T375) — new-file replay from the canonical event log
+// ---------------------------------------------------------------------------
+
+/// Non-derived tables that must survive a rebuild (see `replay.rs` retained list).
+///
+/// These are durable crypto/replication/operational material, not projection
+/// output. `events` and `sync_state` are copied explicitly.
+const RETAINED_TABLES: &[&str] = &[
+    "device_identity",
+    "device_id_tombstone",
+    "device_private_key_store",
+    "peer_content_key_wrap",
+    "encrypted_envelope_index",
+    "signed_replication_control",
+    "replication_cursor",
+    "replication_gap_buffer",
+    "replication_gap_skip_audit",
+    "erasure_ack_projection",
+    "content_key_store",
+    "encrypted_content_blob",
+    // Derived graph rows are not rebuilt by `rebuild_projections`; copy them so a
+    // rebuild does not silently empty the graph. `graph update` heals drift.
+    "graph_node",
+    "graph_edge",
+];
+
+const EVENT_COLS: &str = "event_id, schema_version, aggregate_type, aggregate_id, \
+event_type, occurred_at, actor_json, causation_id, correlation_id, privacy, \
+payload_json, payload_hash, created_at";
+
+pub struct RebuildOptions {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub key: Option<String>,
+    pub dry_run: bool,
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RebuildReport {
+    pub events: u64,
+    pub sync_state: u64,
+    pub side_stores: Vec<(String, u64)>,
+    pub memories: i64,
+    pub turns: i64,
+    pub sessions: i64,
+    pub projects: i64,
+    pub quick_check: String,
+}
+
+fn table_exists(conn: &rusqlite::Connection, schema: &str, table: &str) -> rusqlite::Result<bool> {
+    let sql = format!("SELECT count(*) FROM {schema}.sqlite_master WHERE type='table' AND name=?1");
+    let n: i64 = conn.query_row(&sql, [table], |row| row.get(0))?;
+    Ok(n > 0)
+}
+
+fn count_events(conn: &rusqlite::Connection) -> rusqlite::Result<u64> {
+    let n: i64 = conn.query_row("SELECT count(*) FROM events", [], |row| row.get(0))?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// Refuse an existing destination (including WAL/SHM siblings).
+fn destination_claims(destination: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    out.push(destination.to_path_buf());
+    let name = destination
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !name.is_empty() {
+        out.push(destination.with_file_name(format!("{name}-wal")));
+        out.push(destination.with_file_name(format!("{name}-shm")));
+    }
+    out
+}
+
+/// Rebuild `source` into a fresh `destination` vault from its event log.
+///
+/// The source is only read. The destination must not exist.
+pub fn rebuild_vault_to(
+    source: &Path,
+    destination: &Path,
+    key: &SqlCipherKey,
+) -> Result<RebuildReport, Box<dyn std::error::Error>> {
+    if !source.exists() {
+        return Err(format!("source vault does not exist: {}", source.display()).into());
+    }
+    if let Some(clash) = destination_claims(destination)
+        .into_iter()
+        .find(|p| p.exists())
+    {
+        return Err(format!(
+            "destination already exists: {} (remove it or pick another path)",
+            clash.display()
+        )
+        .into());
+    }
+
+    let source_conn = VaultConnection::open_read_intent(source, key)?;
+    let mut report = RebuildReport::default();
+    {
+        let conn = source_conn.lock()?;
+        report.events = count_events(&conn)?;
+    }
+    if report.events == 0 {
+        return Err("source vault has no events; nothing to rebuild".into());
+    }
+
+    let dest_conn = VaultConnection::open(destination, key)?;
+    dest_conn.migrate()?;
+
+    {
+        let conn = dest_conn.lock()?;
+        let source_lit = source.to_string_lossy().replace('\'', "''");
+        let key_lit = key.expose_secret();
+        conn.execute_batch(&format!(
+            "ATTACH DATABASE '{source_lit}' AS old KEY \"{key_lit}\""
+        ))?;
+
+        let copy = (|| -> rusqlite::Result<()> {
+            conn.execute_batch("BEGIN;")?;
+            let events = conn.execute(
+                &format!(
+                    "INSERT INTO main.events ({EVENT_COLS}) SELECT {EVENT_COLS} FROM old.events"
+                ),
+                [],
+            )?;
+            let sync_state = conn.execute(
+                "INSERT INTO main.sync_state (key, value) SELECT key, value FROM old.sync_state",
+                [],
+            )?;
+            let mut side_stores = Vec::new();
+            for table in RETAINED_TABLES {
+                if !table_exists(&conn, "old", table)? || !table_exists(&conn, "main", table)? {
+                    continue;
+                }
+                let sql = format!("INSERT INTO main.\"{table}\" SELECT * FROM old.\"{table}\"");
+                let rows = conn.execute(&sql, [])?;
+                side_stores.push(((*table).to_string(), u64::try_from(rows).unwrap_or(0)));
+            }
+            conn.execute_batch("COMMIT;")?;
+            report.events = u64::try_from(events).unwrap_or(report.events);
+            report.sync_state = u64::try_from(sync_state).unwrap_or(0);
+            report.side_stores = side_stores;
+            Ok(())
+        })();
+        if let Err(e) = copy {
+            let _ = conn.execute_batch("ROLLBACK;");
+            let _ = conn.execute_batch("DETACH DATABASE old;");
+            let _ = std::fs::remove_file(destination);
+            return Err(format!("copy from source failed: {e}").into());
+        }
+        conn.execute_batch("DETACH DATABASE old;")?;
+        // Replay with FK enforcement off: production writes rows without FK
+        // checks, so historical event logs can contain projections whose parent
+        // ordering is not FK-clean. `quick_check` is the integrity gate.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    }
+
+    let mut store = SqliteEventStore::new(dest_conn.clone());
+    if let Err(e) = store.rebuild_projections() {
+        let _ = std::fs::remove_file(destination);
+        return Err(format!("projection replay failed: {e}").into());
+    }
+    match dest_conn.wal_checkpoint_truncate() {
+        Ok(outcome) => tracing::debug!(?outcome, "rebuild checkpoint"),
+        Err(e) => tracing::warn!(error = %e, "rebuild checkpoint failed (non-fatal)"),
+    }
+
+    {
+        let conn = dest_conn.lock()?;
+        report.quick_check = conn
+            .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+            .unwrap_or_else(|e| format!("quick_check error: {e}"));
+        report.memories =
+            conn.query_row("SELECT count(*) FROM memory_projection", [], |r| r.get(0))?;
+        report.turns = conn.query_row("SELECT count(*) FROM turn_projection", [], |r| r.get(0))?;
+        report.sessions =
+            conn.query_row("SELECT count(*) FROM session_projection", [], |r| r.get(0))?;
+        report.projects =
+            conn.query_row("SELECT count(*) FROM project_projection", [], |r| r.get(0))?;
+    }
+
+    Ok(report)
+}
+
+pub fn run_rebuild(opts: RebuildOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let key = crate::key_resolve::resolve_operator_sqlcipher_key(opts.key)?;
+
+    if opts.dry_run {
+        if !opts.source.exists() {
+            return Err(format!("source vault does not exist: {}", opts.source.display()).into());
+        }
+        let conn = VaultConnection::open_read_intent(&opts.source, &key)?;
+        let events = {
+            let guard = conn.lock()?;
+            count_events(&guard)?
+        };
+        println!(
+            "[dry-run] Would rebuild {} -> {} from {events} events; no files written.",
+            opts.source.display(),
+            opts.destination.display()
+        );
+        println!(
+            "Side stores copied when present: {}",
+            RETAINED_TABLES.join(", ")
+        );
+        println!("Run with the daemon stopped for a consistent snapshot; source is never mutated.");
+        return Ok(());
+    }
+
+    if !opts.confirm {
+        return Err(
+            "vault rebuild requires --confirm (or --dry-run to preview); destination must not exist"
+                .into(),
+        );
+    }
+
+    let report = rebuild_vault_to(&opts.source, &opts.destination, &key)?;
+    println!(
+        "Rebuilt {} -> {}",
+        opts.source.display(),
+        opts.destination.display()
+    );
+    println!("events: {}", report.events);
+    println!("sync_state rows: {}", report.sync_state);
+    if !report.side_stores.is_empty() {
+        let names: Vec<String> = report
+            .side_stores
+            .iter()
+            .map(|(name, rows)| format!("{name}={rows}"))
+            .collect();
+        println!("side stores: {}", names.join(", "));
+    }
+    println!(
+        "projections: memories={} turns={} sessions={} projects={}",
+        report.memories, report.turns, report.sessions, report.projects
+    );
+    println!("quick_check: {}", report.quick_check);
+    println!("source left untouched; move the rebuilt file into place with the daemon stopped.");
+    if report
+        .side_stores
+        .iter()
+        .any(|(name, _)| name == "graph_node")
+    {
+        println!("next: ai-brains graph update");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // vault encrypt (T187)
 // ---------------------------------------------------------------------------
 
@@ -945,5 +1196,114 @@ The old key cannot open the rotated vault."
             .unwrap()
             .unwrap();
         assert_eq!(wrap.status, "active");
+    }
+
+    // -----------------------------------------------------------------------
+    // T375 vault rebuild
+    // -----------------------------------------------------------------------
+
+    fn seed_rebuild_source(dir: &Path, data_key: &DataKey) -> (PathBuf, SqlCipherKey) {
+        use ai_brains_core::ids::ProjectId;
+        use ai_brains_core::privacy::Privacy;
+        use ai_brains_events::payload::ProjectRegisteredPayload;
+        use ai_brains_events::{Actor, AggregateType, Payload, constructors::EventBuilder};
+
+        let path = seed_vault(dir, data_key);
+        let sql = SqlCipherKey::from_data_key(data_key);
+        let conn = VaultConnection::open(&path, &sql).expect("open");
+        let store = SqliteEventStore::new(conn);
+        for name in ["alpha", "beta"] {
+            let project_id = ProjectId::new();
+            let event = EventBuilder::new(
+                AggregateType::Project,
+                project_id.as_uuid(),
+                Actor::System,
+                Privacy::LocalOnly,
+            )
+            .build(Payload::ProjectRegistered(ProjectRegisteredPayload {
+                project_id,
+                name: name.to_string(),
+                tx_id: None,
+            }))
+            .expect("build");
+            store.append_event(&event).expect("append");
+        }
+        store.set_sync_state("nightly.cursor", "42").expect("sync");
+        (path, sql)
+    }
+
+    #[test]
+    fn rebuild_vault_to__seeded_source__copies_events_and_replays() {
+        let dir = tempdir().expect("tempdir");
+        let data_key = DataKey::generate();
+        let (source, sql_key) = seed_rebuild_source(dir.path(), &data_key);
+        let dest = dir.path().join("rebuilt.db");
+
+        let report = rebuild_vault_to(&source, &dest, &sql_key).expect("rebuild");
+        assert_eq!(report.events, 2);
+        assert_eq!(report.sync_state, 1);
+        assert_eq!(report.projects, 2);
+        assert_eq!(report.quick_check, "ok", "{report:?}");
+
+        let src_events: i64 = {
+            let src_conn =
+                VaultConnection::open_read_intent(&source, &sql_key).expect("open source");
+            let conn = src_conn.lock().expect("lock");
+            conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+                .expect("count")
+        };
+        assert_eq!(src_events, 2, "source must not be mutated");
+
+        let dest_conn = VaultConnection::open_read_intent(&dest, &sql_key).expect("open dest");
+        let conn = dest_conn.lock().expect("lock");
+        let dest_events: i64 = conn
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .expect("count");
+        let cursor: String = conn
+            .query_row(
+                "SELECT value FROM sync_state WHERE key='nightly.cursor'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("cursor");
+        assert_eq!(dest_events, 2);
+        assert_eq!(cursor, "42");
+    }
+
+    #[test]
+    fn rebuild_vault_to__existing_destination__refused() {
+        let dir = tempdir().expect("tempdir");
+        let data_key = DataKey::generate();
+        let (source, sql_key) = seed_rebuild_source(dir.path(), &data_key);
+        let dest = dir.path().join("rebuilt.db");
+        fs::write(&dest, b"occupied").expect("seed dest");
+
+        let err = rebuild_vault_to(&source, &dest, &sql_key).expect_err("must refuse");
+        assert!(
+            err.to_string().contains("destination already exists"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&dest).expect("read"), b"occupied");
+    }
+
+    #[test]
+    fn run_rebuild__without_confirm__refused_and_writes_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let data_key = DataKey::generate();
+        let (source, _sql_key) = seed_rebuild_source(dir.path(), &data_key);
+        let dest = dir.path().join("rebuilt.db");
+        let data_key_hex = hex::encode(data_key.expose_secret());
+        let key_lit = format!("x'{data_key_hex}'");
+
+        let err = run_rebuild(RebuildOptions {
+            source,
+            destination: dest.clone(),
+            key: Some(key_lit),
+            dry_run: false,
+            confirm: false,
+        })
+        .expect_err("must refuse");
+        assert!(err.to_string().contains("--confirm"), "{err}");
+        assert!(!dest.exists(), "no destination on refusal");
     }
 }

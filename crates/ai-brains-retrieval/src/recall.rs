@@ -645,13 +645,12 @@ pub fn recall_full(
 // Unified IPC Bridge Query
 // ---------------------------------------------------------------------------
 
-/// Query Ledgerful's Tantivy search via `ledgerful search --json`.
-/// Parses the NDJSON response for `BridgeRecord::Insight` entries.
+/// Query Ledgerful's Tantivy search via `ledgerful search --json-lines`.
 ///
-/// Returns Ok(Vec) on success. On any failure (CLI missing, non-zero exit,
-/// parse errors), returns an Err so the caller can fall back to local FTS5.
+/// Ledgerful 0.2.19 changed `--json` to a single schemaVersion-1 envelope;
+/// `--json-lines` keeps the NDJSON `BridgeRecord` stream this parser expects.
 fn bridge_search_args(query: &str) -> Vec<&str> {
-    vec!["search", "--auto-index", "--json", query]
+    vec!["search", "--auto-index", "--json-lines", query]
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -910,7 +909,10 @@ mod tests {
     #[test]
     fn bridge_search_args_includes_auto_index_flag_and_query() {
         let args = bridge_search_args("some query");
-        assert_eq!(args, vec!["search", "--auto-index", "--json", "some query"]);
+        assert_eq!(
+            args,
+            vec!["search", "--auto-index", "--json-lines", "some query"]
+        );
     }
 
     #[test]
@@ -1044,5 +1046,18 @@ mod tests {
 
         assert_eq!(blended.len(), 1);
         assert_eq!(blended[0].privacy, Some(Privacy::NeverInject));
+    }
+
+    /// T375: Ledgerful 0.2.19 moved `--json` to a schemaVersion-1 envelope.
+    /// The NDJSON bridge parser must ask for the legacy line stream.
+    #[test]
+    #[allow(non_snake_case)]
+    fn bridge_search_args__ledgerful_0219__json_lines_ndjson() {
+        let args = bridge_search_args("vault key");
+        assert_eq!(
+            args,
+            vec!["search", "--auto-index", "--json-lines", "vault key"]
+        );
+        assert!(!args.contains(&"--json"));
     }
 }

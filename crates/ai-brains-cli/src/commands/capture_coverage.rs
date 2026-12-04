@@ -628,7 +628,14 @@ fn classify_opencode_row(
                 ) {
                     Ok(raw) => Some(raw),
                     Err(e) => {
-                        tracing::warn!(error = %e, "opencode session list failed");
+                        if opts.format.eq_ignore_ascii_case("json") {
+                            // T257: JSON stdout stays machine-clean. Surface the soft
+                            // failure as a warning token instead of a log line.
+                            warnings.push("opencode_list_failed".to_string());
+                            tracing::debug!(error = %e, "opencode session list failed");
+                        } else {
+                            tracing::warn!(error = %e, "opencode session list failed");
+                        }
                         None
                     }
                 }

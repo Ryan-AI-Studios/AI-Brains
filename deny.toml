@@ -1,6 +1,10 @@
 [advisories]
 unmaintained = "workspace"
 unsound = "workspace"
+# T375: chrono is unmaintained (RUSTSEC-2026-0543) with no maintained drop-in
+# replacement; it is a pinned workspace dependency used for timestamps only.
+# Revisit when a maintained release (or a replacement) is available.
+ignore = ["RUSTSEC-2026-0543"]
 
 [licenses]
 allow = [
@@ -16,6 +20,11 @@ allow = [
     "Zlib",
     "CDLA-Permissive-2.0",
     "PolyForm-Noncommercial-1.0.0",
+    # T375: sqlcipher-src 420.0.0 ships the SQLCipher amalgamation under
+    # "MIT AND BSD-3-Clause AND blessing AND WTFPL". Both extras are permissive
+    # (SQLCipher's blessing notice and the WTFPL); no copyleft obligation.
+    "blessing",
+    "WTFPL",
 ]
 
 [bans]

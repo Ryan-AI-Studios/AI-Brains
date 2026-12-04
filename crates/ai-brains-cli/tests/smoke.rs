@@ -160,8 +160,13 @@ fn sync_query__format_ndjson__no_ledger_heading() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
+    // AC14 is about the human heading line, not record content: bridge records can
+    // legitimately contain the phrase (they quote indexed source symbols).
     assert!(
-        !stdout.contains("Ledgerful Ledger Search"),
+        !stdout.lines().any(
+            |line| line.trim_start().starts_with("Ledgerful Ledger Search")
+                || line.trim_start().starts_with("--- Ledgerful Ledger Search")
+        ),
         "ndjson must not emit the ledger pane heading; got: {stdout}"
     );
 }

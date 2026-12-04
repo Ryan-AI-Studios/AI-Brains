@@ -3009,6 +3009,24 @@ enum VaultCommands {
         #[arg(long)]
         backup_dir: Option<PathBuf>,
     },
+    /// [dangerous] Rebuild a damaged vault into a fresh file from its event log (T375).
+    #[command(
+        after_help = "Reads the source only. The destination must not exist.\nCopies events, sync_state, and non-derived side stores, then replays projections with FK enforcement off (matches production writes) and runs quick_check.\nStop the daemon for a consistent snapshot. Move the rebuilt file into place afterwards; this command never swaps it for you.\nExamples:\n  ai-brains vault rebuild --destination ./vault.rebuilt.db --dry-run\n  ai-brains vault rebuild --destination ./vault.rebuilt.db --confirm"
+    )]
+    Rebuild {
+        /// Source vault (defaults to --vault-path / AI_BRAINS_VAULT_PATH)
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// New vault file; must not exist
+        #[arg(long)]
+        destination: PathBuf,
+        /// Preview counts; no files written
+        #[arg(long)]
+        dry_run: bool,
+        /// Required for the write
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -5175,6 +5193,9 @@ fn run_sync_path_free(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             VaultCommands::RotateDatakey { .. } => {
                 unreachable!("vault rotate-datakey is not vault-path-free; handled in async run()")
             }
+            VaultCommands::Rebuild { .. } => {
+                unreachable!("vault rebuild requires a vault path; handled in async run()")
+            }
         },
         _ => unreachable!("run_sync_path_free only for vault-path-free commands"),
     }
@@ -5343,6 +5364,30 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         .await;
     }
 
+    // T375: rebuild writes only to a fresh destination; run before AppContext.
+    if let Commands::Vault {
+        command:
+            VaultCommands::Rebuild {
+                source,
+                destination,
+                dry_run,
+                confirm,
+            },
+    } = cli.command.as_ref()
+    {
+        let source = source
+            .clone()
+            .or(cli.vault_path.clone())
+            .ok_or("vault rebuild requires --source or --vault-path / AI_BRAINS_VAULT_PATH")?;
+        return commands::vault::run_rebuild(commands::vault::RebuildOptions {
+            source,
+            destination: destination.clone(),
+            key: cli.key.clone(),
+            dry_run: *dry_run,
+            confirm: *confirm,
+        });
+    }
+
     let ctx = AppContext::from_cli(cli.vault_path.clone(), cli.key.clone())?;
     // T240 F3 / T257 F6: record mismatch; flush after the command (handle_cli_result).
     commands::identity_warn::record_identity_mismatch(&ctx);
@@ -5358,6 +5403,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Vault {
             command: VaultCommands::RotateDatakey { .. },
         } => unreachable!("vault rotate-datakey handled before AppContext"),
+        Commands::Vault {
+            command: VaultCommands::Rebuild { .. },
+        } => unreachable!("vault rebuild handled before AppContext"),
         Commands::Recovery { .. } => unreachable!("recovery handled before AppContext"),
         Commands::Doctor { .. } => unreachable!("doctor handled before AppContext"),
         Commands::Status { .. } => unreachable!("status handled before AppContext"),

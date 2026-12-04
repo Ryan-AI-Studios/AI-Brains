@@ -14,6 +14,24 @@ use std::str::FromStr;
 /// Pretty and JSON Index-fill honesty SOOT (T362 F3 / T346).
 pub const INDEX_FILL_HONESTY_HINT: &str = "No FTS hits; showing in-scope pins";
 
+/// Hermetic/test escape hatch: `AI_BRAINS_NO_BRIDGE=1` forces `--no-bridge`.
+///
+/// The Ledgerful bridge shells out to the operator's `ledgerful`; tests must not
+/// depend on that install (T279 precedent: `AI_BRAINS_PREFLIGHT_SKIP_LIVE_HOTSPOTS`).
+pub(crate) fn no_bridge_effective(flag: bool) -> bool {
+    flag || no_bridge_env_value(std::env::var("AI_BRAINS_NO_BRIDGE").ok().as_deref())
+}
+
+fn no_bridge_env_value(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+    .unwrap_or(false)
+}
+
 pub struct RecallRunOptions {
     pub query: String,
     pub limit: usize,
@@ -174,6 +192,7 @@ pub fn run(
     ctx: &AppContext,
     mut options: RecallRunOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    options.no_bridge = no_bridge_effective(options.no_bridge);
     let resolved_session_id = resolve_session(
         &ctx.conn,
         options.session_id,
@@ -1802,5 +1821,17 @@ mod tests {
             Some(0),
             &[],
         ));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn no_bridge_env_value__truthy_and_falsey() {
+        for truthy in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(no_bridge_env_value(Some(truthy)), "{truthy}");
+        }
+        for falsey in ["", "0", "false", "off", "no", "nope"] {
+            assert!(!no_bridge_env_value(Some(falsey)), "{falsey}");
+        }
+        assert!(!no_bridge_env_value(None));
     }
 }
