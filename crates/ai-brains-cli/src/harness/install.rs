@@ -314,7 +314,10 @@ try {
     body.push_str(
         r#"    # Capture hook stdout so human ingest prose never reaches AGY Stop stdout (F8).
     # Redirect native stdout of the child; merge any residual into stderr diagnostics.
-    $hookOut = & $aiExe 'agy-hook' '--payload' $payload 2>&1 | ForEach-Object {
+    # Windows PowerShell 5.1 drops embedded quotes from native arguments; escape them
+    # so agy-hook receives valid JSON (T374 AC6 live payload proof).
+    $payloadArg = $payload -replace '"', '\"'
+    $hookOut = & $aiExe 'agy-hook' '--payload' $payloadArg 2>&1 | ForEach-Object {
         if ($_ -is [System.Management.Automation.ErrorRecord]) {
             [Console]::Error.WriteLine($_.ToString())
         } else {
@@ -2499,6 +2502,19 @@ mod tests {
         );
         assert!(body.contains("Test-Path"));
         assert!(body.contains("& $aiExe 'agy-hook'"));
+        // T374 AC6: Windows PowerShell 5.1 must receive quote-escaped JSON.
+        assert!(
+            body.contains(r#"$payloadArg = $payload -replace '"', '\"'"#),
+            "payload quote escaping missing: {body}"
+        );
+        assert!(
+            body.contains("'--payload' $payloadArg"),
+            "escaped payload argument missing: {body}"
+        );
+        assert!(
+            !body.contains("'--payload' $payload 2>&1"),
+            "unescaped JSON argument must not be passed: {body}"
+        );
     }
 
     #[test]
