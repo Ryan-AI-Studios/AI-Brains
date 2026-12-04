@@ -167,7 +167,8 @@ fn antigravity_import__this_project_history__found_one_global_two() {
         .expect("coverage");
     let cov_stdout = String::from_utf8_lossy(&cov_out.stdout);
     assert!(cov_out.status.success(), "cov={}", cov_stdout);
-    let json: serde_json::Value = serde_json::from_str(&cov_stdout).expect("json");
+    let json: serde_json::Value = serde_json::from_str(&cov_stdout)
+        .unwrap_or_else(|e| panic!("coverage json ({e}); stdout={cov_stdout:?}"));
     let agy = json["sources"]
         .as_array()
         .expect("sources")

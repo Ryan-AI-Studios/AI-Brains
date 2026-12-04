@@ -415,6 +415,7 @@ pub async fn run_query(
     no_bridge: bool,
     limit: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let no_bridge = crate::commands::recall::no_bridge_effective(no_bridge);
     let fmt = format.unwrap_or_else(|| "pretty".to_string());
 
     // T231 F29: honest Option project resolve — no "default-project", no ProjectId::new().

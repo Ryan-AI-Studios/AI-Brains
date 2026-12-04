@@ -4,6 +4,13 @@ retries = 1
 # period=30s marks tests slow; terminate-after=4 kills after 120s total.
 # Documented in Docs/ci-tooling.md. Very long suites should use __slow + override if needed.
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+# T375: these suites seed a vault by spawning the CLI once per pin (~18 spawns).
+# On a Windows dev box with an AV-scanned disk that can reach ~2 minutes; CI
+# runners finish in seconds. Give them headroom rather than hiding the coverage.
+[[profile.default.overrides]]
+filter = 'binary(recall_rank_v3) | binary(recall_rank_v2) | binary(recall_pin_rank) | binary(recall_global_prefer) | binary(cross_repo_bridge_smoke)'
+slow-timeout = { period = "60s", terminate-after = 5 }
 # T187: zero-key escape hatch is NOT set here (nextest 0.9.x profile env is
 # not relied on). CI sets AI_BRAINS_ALLOW_ZERO_KEY=1 in workflow env; local
 # `scripts/dev-check.ps1` sets it; CLI hermetic_bin and store fixture TempEnv

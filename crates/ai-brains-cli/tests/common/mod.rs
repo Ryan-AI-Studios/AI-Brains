@@ -55,6 +55,9 @@ pub const AMBIENT_DENYLIST: &[&str] = &[
     "AI_BRAINS_PREFLIGHT_PRINCIPAL_ID",
     // T279 F13: strip ambient skip so hermetic_bin can force-on without host leak.
     "AI_BRAINS_PREFLIGHT_SKIP_LIVE_HOTSPOTS",
+    // T375: strip ambient bridge opt-out; hermetic_bin sets it so tests never
+    // spawn the operator's installed `ledgerful` (slow under parallel load).
+    "AI_BRAINS_NO_BRIDGE",
     // Ledgerful TX id (preferred + deprecated alias) — strip ambient pollution
     "LEDGERFUL_TX_ID",
     "CHANGEGUARD_TX_ID",
@@ -105,6 +108,8 @@ pub fn hermetic_bin() -> Command {
     cmd.env("AI_BRAINS_KEY", ZERO_SQLCIPHER_KEY);
     // T279 F13: repo-cwd `ledgerful hotspots` must not leak into hermetic Safety.
     cmd.env("AI_BRAINS_PREFLIGHT_SKIP_LIVE_HOTSPOTS", "1");
+    // T375: hermetic tests must not spawn the operator's `ledgerful` bridge.
+    cmd.env("AI_BRAINS_NO_BRIDGE", "1");
     cmd
 }
 

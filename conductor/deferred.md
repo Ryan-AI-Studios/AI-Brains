@@ -6038,3 +6038,12 @@ P12 residual implemented 2026-08-01. Normative: `conductor/tracks/trackT186-herm
 | 2026-08-12 | ai-brains | T241 | low | F22 soft: bootstrap success soft-resolve hermetic | Soft residual; not DoD |
 | 2026-08-12 | ai-brains | T241 | low | L1 after_help dual-site vs CAPABILITY_CATALOG | Sync comment; clap after_help static |
 | 2026-08-12 | ai-brains | T241 | low | L2 dual short-SOOT constants CLI vs CP | Substring locked by tests |
+
+### T375 closeout (2026-12-04)
+
+| Item | Disposition |
+|------|-------------|
+| Legacy plaintext `vault.db.plain-20260804104801` (59 MB) beside the live vault | **Residual (low)** - pre-existing, gitignored; delete after owner confirms no recovery need. |
+| `vault rebuild` does not swap files or start the daemon | **By design** - operator moves the rebuilt file with the daemon stopped; documented in `after_help`. |
+| OpenCode V2 live `session.idle` fire proof | **Residual (low)** - plugin loads with no error under 2.4.2; a full idle capture needs a live session. Hermetic V2 fixtures cover the ingest path. |
+| Ledgerful `bridge` commands are hidden but still callable in 0.2.19 | **Accepted** - verified live; no alternative surface for hotspots/ledger NDJSON. |

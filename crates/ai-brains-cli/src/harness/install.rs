@@ -858,7 +858,12 @@ pub fn plan_opencode_install(home: &Path) -> InstallPlan {
     }
 }
 
-/// Zero-deps ESM plugin body (F8–F15 / F33 / F9). Bakes `ai-brains` spawn when given.
+/// Zero-deps ESM plugin body (F8–F15 / F33 / F9 / T375). Bakes `ai-brains` spawn when given.
+///
+/// OpenCode 2.x loads local plugins as a default export carrying `id` plus a
+/// `setup` (or `effect`) function. V1's `export default function` is rejected
+/// with "Plugin must export a default definition with an id and an effect or
+/// setup function", so the managed body is a V2 definition.
 pub fn opencode_plugin_js_body(cli_exe: Option<&Path>) -> String {
     // Retain F9 SOOT in the production binary; the JS filter below mirrors it.
     let _ = (
@@ -880,13 +885,14 @@ pub fn opencode_plugin_js_body(cli_exe: Option<&Path>) -> String {
     };
     format!(
         r#"{marker}
+// OpenCode 2.x plugin: default export {{ id, setup }} (V1 function exports are rejected).
 // Auto-loaded from ~/.config/opencode/plugins/ (or OPENCODE_CONFIG_DIR/plugins/).
-// Live path: session.idle or session.status idle → parentID skip → in-flight → client.session.messages
-//   → (F12 fallback) opencode export 120s → opencode-hook.
+// Live path: session.idle or session.status idle → parentID skip → in-flight → ctx.session.context
+//   → (F12 fallback) `opencode session export` 120s → opencode-hook.
 // Fail-open into OpenCode (never throw). Fail-closed child safety on session.get.
 // Batch backstop: ai-brains opencode-import. Temp export files are unlinked after hook.
 
-{baked_decl}const inFlight = new Map();
+{baked_decl}const inFlight = new Set();
 
 async function unlinkQuiet(p) {{
   if (!p) return;
@@ -910,7 +916,7 @@ async function writeTempExport(sessionID, exportDoc) {{
   return messagesPath;
 }}
 
-/** F12: CLI export fallback with 120s timeout when SDK messages fail. */
+/** F12: CLI export fallback with 120s timeout when the SDK call fails. */
 async function exportViaCli(sessionID) {{
   const {{ spawn }} = await import("node:child_process");
   const fs = await import("node:fs/promises");
@@ -921,7 +927,7 @@ async function exportViaCli(sessionID) {{
     `ai-brains-oc-export-${{sessionID.replace(/[^a-zA-Z0-9_-]/g, "_")}}.json`
   );
   return new Promise((resolve) => {{
-    const child = spawn("opencode", ["export", sessionID], {{
+    const child = spawn("opencode", ["session", "export", sessionID], {{
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
     }});
@@ -955,109 +961,126 @@ async function exportViaCli(sessionID) {{
   }});
 }}
 
-export default function aiBrainsCapture({{ client, directory, worktree }}) {{
-  return {{
-    event: async ({{ event }}) => {{
+/** V2 events carry `data.sessionID` / `data.status.type`. */
+function isIdleEvent(event) {{
+  const type = String(event?.type || "").toLowerCase();
+  const statusType = event?.data?.status?.type;
+  return (
+    type === "session.idle" ||
+    (type === "session.status" &&
+      String(statusType == null ? "" : statusType).toLowerCase() === "idle")
+  );
+}}
+
+async function captureSession(ctx, sessionID) {{
+  let messagesPath = null;
+  let exportPath = null;
+  try {{
+    let parentID = null;
+    try {{
+      const sess = await ctx.session.get({{ sessionID }});
+      parentID = sess?.parentID ?? sess?.data?.parentID ?? null;
+    }} catch (_) {{
+      // fail-closed child safety (AC21): skip ingest when parent lookup fails
+      return;
+    }}
+    if (parentID) return;
+
+    const directory = ctx.location?.directory;
+    try {{
+      const list = await ctx.session.context({{ sessionID }});
+      const exportDoc = {{
+        info: {{ id: sessionID, directory, worktree: directory }},
+        messages: Array.isArray(list) ? list : [],
+      }};
+      messagesPath = await writeTempExport(sessionID, exportDoc);
+    }} catch (_) {{
+      messagesPath = null;
+    }}
+
+    // F12 hard: CLI export fallback (120s) if the SDK call failed
+    if (!messagesPath) {{
+      exportPath = await exportViaCli(sessionID);
+    }}
+    if (!messagesPath && !exportPath) return;
+
+    const payload = {{
+      sessionId: sessionID,
+      directory: directory || undefined,
+      worktree: directory || undefined,
+      parentId: parentID || undefined,
+      messagesPath: messagesPath || undefined,
+      exportPath: exportPath || undefined,
+      event: "session.idle",
+    }};
+
+    const {{ spawn }} = await import("node:child_process");
+    try {{
+      await new Promise((resolve) => {{
+        const child = spawn(
+          {spawn_cli},
+          ["opencode-hook", "--payload", JSON.stringify(payload)],
+          {{ stdio: ["ignore", "ignore", "pipe"], shell: false }}
+        );
+        child.on("error", () => resolve());
+        child.on("close", () => resolve());
+        setTimeout(() => {{
+          try {{ child.kill(); }} catch (_) {{}}
+          resolve();
+        }}, 120000);
+      }});
+    }} finally {{
+      // Capture privacy: always delete temp export files after hook (or error/timeout)
+      await unlinkQuiet(messagesPath);
+      await unlinkQuiet(exportPath);
+      messagesPath = null;
+      exportPath = null;
+    }}
+  }} finally {{
+    // Belt-and-suspenders if we returned early after writing temps
+    await unlinkQuiet(messagesPath);
+    await unlinkQuiet(exportPath);
+    inFlight.delete(sessionID);
+  }}
+}}
+
+async function handleEvent(ctx, event) {{
+  if (!isIdleEvent(event)) return;
+  const sessionID = event?.data?.sessionID || "";
+  if (!sessionID) return;
+  if (inFlight.has(sessionID)) return;
+  inFlight.add(sessionID);
+  try {{
+    await captureSession(ctx, sessionID);
+  }} finally {{
+    inFlight.delete(sessionID);
+  }}
+}}
+
+export default {{
+  id: "ai-brains-capture",
+  async setup(ctx) {{
+    const controller = new AbortController();
+    void (async () => {{
       try {{
-        const type = event?.type || event?.name || "";
-        const statusType = event?.properties?.status?.type; // the STRING, not the object
-        const typeLc = String(type).toLowerCase();
-        const isIdle =
-          typeLc === "session.idle" ||
-          (typeLc === "session.status" &&
-            String(statusType == null ? "" : statusType).toLowerCase() === "idle");
-        if (!isIdle) return;
-        const sessionID =
-          event?.properties?.sessionID ||
-          event?.properties?.sessionId ||
-          event?.sessionID ||
-          "";
-        if (!sessionID) return;
-
-        if (inFlight.get(sessionID)) return;
-        inFlight.set(sessionID, true);
-        let messagesPath = null;
-        let exportPath = null;
-        try {{
-          let parentID = null;
+        const stream = ctx.event.subscribe({{
+          types: ["session.idle", "session.status"],
+          signal: controller.signal,
+        }});
+        for await (const event of stream) {{
           try {{
-            const sess = await client.session.get({{ path: {{ id: sessionID }} }});
-            parentID =
-              sess?.data?.parentID ||
-              sess?.data?.parentId ||
-              sess?.parentID ||
-              sess?.parentId ||
-              null;
+            await handleEvent(ctx, event);
           }} catch (_) {{
-            // fail-closed child safety (AC21): skip ingest when parent lookup fails
-            return;
+            /* fail-open per event */
           }}
-          if (parentID) return;
-
-          try {{
-            const msgs = await client.session.messages({{
-              path: {{ id: sessionID }},
-            }});
-            const list = msgs?.data || msgs || [];
-            const exportDoc = {{
-              info: {{ id: sessionID, directory, worktree }},
-              messages: Array.isArray(list) ? list : [],
-            }};
-            messagesPath = await writeTempExport(sessionID, exportDoc);
-          }} catch (_) {{
-            messagesPath = null;
-          }}
-
-          // F12 hard: CLI export fallback (120s) if SDK messages failed
-          if (!messagesPath) {{
-            exportPath = await exportViaCli(sessionID);
-          }}
-          if (!messagesPath && !exportPath) return;
-
-          const payload = {{
-            sessionId: sessionID,
-            directory: directory || undefined,
-            worktree: worktree || undefined,
-            parentId: parentID || undefined,
-            messagesPath: messagesPath || undefined,
-            exportPath: exportPath || undefined,
-            event: "session.idle",
-          }};
-
-          const {{ spawn }} = await import("node:child_process");
-          try {{
-            await new Promise((resolve) => {{
-              const child = spawn(
-                {spawn_cli},
-                ["opencode-hook", "--payload", JSON.stringify(payload)],
-                {{ stdio: ["ignore", "ignore", "pipe"], shell: false }}
-              );
-              child.on("error", () => resolve());
-              child.on("close", () => resolve());
-              setTimeout(() => {{
-                try {{ child.kill(); }} catch (_) {{}}
-                resolve();
-              }}, 120000);
-            }});
-          }} finally {{
-            // Capture privacy: always delete temp export files after hook (or error/timeout)
-            await unlinkQuiet(messagesPath);
-            await unlinkQuiet(exportPath);
-            messagesPath = null;
-            exportPath = null;
-          }}
-        }} finally {{
-          // Belt-and-suspenders if we returned early after writing temps
-          await unlinkQuiet(messagesPath);
-          await unlinkQuiet(exportPath);
-          inFlight.delete(sessionID);
         }}
       }} catch (_) {{
-        /* fail-open */
+        /* fail-open: never break the host */
       }}
-    }},
-  }};
-}}
+    }})();
+    return () => controller.abort();
+  }},
+}};
 "#,
         marker = OPENCODE_PLUGIN_MARKER,
         baked_decl = baked_decl,
@@ -2136,14 +2159,23 @@ mod tests {
         assert!(raw.contains("session.idle"));
         assert!(raw.contains("session.status"));
         assert!(raw.contains("statusType"));
+        // T375: OpenCode 2.x plugin contract.
+        assert!(raw.contains(r#"id: "ai-brains-capture""#));
+        assert!(raw.contains("async setup(ctx)"));
+        assert!(raw.contains("ctx.event.subscribe"));
+        assert!(raw.contains("ctx.session.context"));
+        assert!(raw.contains("ctx.session.get"));
+        assert!(raw.contains("return () => controller.abort();"));
         assert!(
-            raw.contains(
-                r#"spawn(
-                "ai-brains","#
-            ) || raw.contains(r#"spawn("ai-brains""#),
+            !raw.contains("export default function"),
+            "V1 function export is rejected by OpenCode 2.x"
+        );
+        assert!(raw.contains("data?.sessionID"));
+        assert!(
+            raw.contains("\"ai-brains\",") || raw.contains("bakedCli || \"ai-brains\""),
             "None bake must PATH-spawn ai-brains"
         );
-        assert!(raw.contains(r#"spawn("opencode", ["export""#));
+        assert!(raw.contains(r#"spawn("opencode", ["session", "export""#));
         assert!(!raw.contains("const bakedCli"));
         assert!(
             !raw.contains(r#"if (type !== "session.idle") return;"#),
@@ -2520,7 +2552,7 @@ mod tests {
         );
         assert!(body.contains(r#"bakedCli || "ai-brains""#));
         assert!(
-            body.contains(r#"spawn("opencode", ["export""#),
+            body.contains(r#"spawn("opencode", ["session", "export""#),
             "must not bake the opencode export spawn"
         );
         assert!(body.contains("// AI-Brains managed (T238)"));
@@ -2530,10 +2562,7 @@ mod tests {
     fn opencode_plugin_js_body__none__spawn_ai_brains() {
         let body = opencode_plugin_js_body(None);
         assert!(
-            body.contains(
-                r#"spawn(
-                "ai-brains","#
-            ) || body.contains(r#"spawn("ai-brains""#),
+            body.contains("\"ai-brains\","),
             "None bake must PATH-spawn ai-brains; got spawn site missing"
         );
         assert!(!body.contains("const bakedCli"));

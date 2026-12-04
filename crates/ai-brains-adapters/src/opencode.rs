@@ -68,7 +68,7 @@ pub fn opencode_capability() -> AdapterCapability {
         level: CapabilityLevel::Full,
         supports_hooks: true,
         supports_wrapper_mode: false,
-        notes: "Live: `harness install --harness opencode` writes `~/.config/opencode/plugins/ai-brains-capture.js` (session.idle; schema-deprecated risk — batch is completeness backstop). Child/subagent sessions with parentID are skipped (plugin fail-closed on session.get failure; list parentID skip). Synthetic/ignored/editor_context text parts dropped; bare non-synthetic user text kept. Live prefers client.session.messages (export fallback, 120s). Batch: `opencode session list --format json` + `opencode export` + watermark at ~/.ai-brains/opencode-import-cursor.json — never opens opencode.db. List default cap 100 (list_capped warn when len>=100 even if --max-sessions higher). Turn ids use msg_* for stability (v5(session,msg_id)); delta is max turn_index + watermark (same class as Grok turn-{i} residual — not existence-check per msg_id). OPENCODE_CONFIG_DIR relocates config. --pure / OPENCODE_DISABLE_DEFAULT_PLUGINS soft. SYSTEM scheduled import may still --skip-import (T239)."
+        notes: "Live: `harness install --harness opencode` writes `~/.config/opencode/plugins/ai-brains-capture.js` (T375: OpenCode 2.x default export {id,setup}; ctx.event.subscribe; ctx.session.context; CLI fallback `opencode session export`). Child/subagent sessions with parentID are skipped (plugin fail-closed on session.get failure; list parentID skip). V2 (type/text/content/time.created) and V1 nested ({info,parts}) message shapes both normalize; synthetic/ignored/editor_context and reasoning/tool parts dropped. Batch: `opencode session list --format json` + `opencode session export` + watermark at ~/.ai-brains/opencode-import-cursor.json — never opens opencode.db. List default cap 100 (list_capped warn when len>=100 even if --max-sessions higher). Turn ids use msg_* for stability (v5(session,msg_id)); delta is max turn_index + watermark (same class as Grok turn-{i} residual — not existence-check per msg_id). OPENCODE_CONFIG_DIR relocates config. --pure / OPENCODE_DISABLE_DEFAULT_PLUGINS soft. SYSTEM scheduled import may still --skip-import (T239)."
             .to_string(),
         governed_reads: Vec::new(),
         governed_writes: Vec::new(),
@@ -966,7 +966,13 @@ fn run_opencode_export_blocking(
     timeout: Duration,
     config_dir: Option<&Path>,
 ) -> std::result::Result<String, ExportErr> {
-    run_opencode_command_blocking(bin, &["export", session_id], timeout, config_dir, None)
+    run_opencode_command_blocking(
+        bin,
+        &["session", "export", session_id],
+        timeout,
+        config_dir,
+        None,
+    )
 }
 
 fn run_opencode_list(
