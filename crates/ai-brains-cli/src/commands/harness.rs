@@ -108,6 +108,8 @@ pub fn run_install(opts: HarnessInstallOptions) -> GovernedResult {
 
     let mut pending_only = true;
     let mut any_ready_attempt = false;
+    // T374 F8: remember an AGY path refusal, continue later harnesses, fail at the end.
+    let mut agy_path_refusal: Option<String> = None;
 
     for id in &ids {
         if id.install_ready() {
@@ -232,6 +234,12 @@ pub fn run_install(opts: HarnessInstallOptions) -> GovernedResult {
                 }
                 Err(e) => {
                     eprintln!("install failed: {e}");
+                    if *id == HarnessId::Agy && crate::harness::install::is_agy_path_refusal(&e) {
+                        // T374 F8: scoped continuation. Only the controlled path
+                        // refusal continues; every other error stays immediate.
+                        agy_path_refusal = Some(e);
+                        continue;
+                    }
                     return Err(Box::new(governed_common::GovernedCliError::emitted(
                         governed_common::EXIT_INTERNAL,
                         e,
@@ -275,6 +283,13 @@ pub fn run_install(opts: HarnessInstallOptions) -> GovernedResult {
     if pending_only && !any_ready_attempt && !opts.dry_run {
         // F14 / L7: all-pending → exit 0 + one-line summary
         println!("{}", install_pending_summary(&ids));
+    }
+
+    if let Some(reason) = agy_path_refusal {
+        return Err(Box::new(governed_common::GovernedCliError::emitted(
+            governed_common::EXIT_INTERNAL,
+            reason,
+        )));
     }
 
     Ok(())

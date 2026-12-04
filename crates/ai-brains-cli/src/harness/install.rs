@@ -120,15 +120,74 @@ pub fn agy_wrapper_path(home: &Path) -> PathBuf {
     join_rel(home, ".ai-brains/hooks/agy-stop.ps1")
 }
 
-/// Build PowerShell -File command with absolute wrapper path (F15 quoting).
+/// Build the AGY PowerShell `-File` line (T374 F1). The wrapper path is **unquoted**: the AGY
+/// runner passes the quoted form through to `-File` verbatim ("Illegal characters in path").
+///
+/// Does not validate. A live command must come from [`install_agy`], which refuses paths
+/// containing whitespace or `"` (F4).
+#[allow(dead_code)] // public adapter kept for tests/tools; install_agy resolves once.
 pub fn agy_command_line(wrapper: &Path) -> String {
-    windows_powershell_shell_command(wrapper)
+    agy_command_line_with_exe(wrapper, &windows_powershell_exe())
 }
 
+/// Format the AGY line for an already-resolved PowerShell exe (T374 F6).
+fn agy_command_line_with_exe(wrapper: &Path, exe: &str) -> String {
+    format!(
+        "{exe} -NoProfile -ExecutionPolicy Bypass -File {}",
+        wrapper.display()
+    )
+}
+
+/// Refuse AGY hook paths that an unquoted `-File` line cannot carry (T374 F4/F5).
+/// The wrapper is checked first, then the PowerShell exe. Whitespace/quote use the
+/// F4 reason; shell metacharacters use the F5 reason.
+fn reject_unsafe_agy_paths(wrapper: &Path, exe: &str) -> Result<(), String> {
+    const METACHARS: &[char] = &[
+        '&', '|', '<', '>', '(', ')', '^', '%', '!', '\'', '$', ';', '`', '{', '}', '[', ']', '#',
+    ];
+    let check = |label: &str, value: &str| -> Result<(), String> {
+        if value.chars().any(|c| c.is_whitespace() || c == '"') {
+            return Err(format!(
+                "agy hook path contains whitespace or quote: {label} {value}"
+            ));
+        }
+        if value.chars().any(|c| METACHARS.contains(&c)) {
+            return Err(format!(
+                "agy hook path contains shell metacharacter: {label} {value}"
+            ));
+        }
+        Ok(())
+    };
+    check("wrapper", &wrapper.display().to_string())?;
+    check("powershell exe", exe)
+}
+
+/// Exact controlled AGY path-refusal prefixes (T374 F7). Used by bulk callers.
+pub(crate) const AGY_PATH_REFUSAL_PREFIXES: [&str; 2] = [
+    "agy hook path contains whitespace or quote: ",
+    "agy hook path contains shell metacharacter: ",
+];
+
+/// True only for the two controlled AGY path-refusal reasons (T374 F7).
+///
+/// Any other installer error (I/O, corrupt JSON, prefs) must keep its existing
+/// immediate-failure behavior and must never match this classifier.
+pub(crate) fn is_agy_path_refusal(err: &str) -> bool {
+    AGY_PATH_REFUSAL_PREFIXES
+        .iter()
+        .any(|prefix| err.starts_with(prefix))
+}
+
+#[allow(dead_code)] // public adapter kept for tests/tools; install_agy resolves once.
 pub fn plan_agy_install(home: &Path) -> InstallPlan {
+    plan_agy_install_with_exe(home, &windows_powershell_exe())
+}
+
+/// Build the AGY plan for an already-resolved exe (T374 F6). No validation here.
+fn plan_agy_install_with_exe(home: &Path, exe: &str) -> InstallPlan {
     let wrapper_path = agy_wrapper_path(home);
     let hooks_path = agy_hooks_soot_path(home);
-    let command_line = agy_command_line(&wrapper_path);
+    let command_line = agy_command_line_with_exe(&wrapper_path, exe);
     InstallPlan {
         harness: HarnessId::Agy,
         hooks_path,
@@ -327,7 +386,10 @@ pub fn f34_map_contract_summary() -> String {
 
 /// Install AGY wiring (or dry-run). Idempotent.
 pub fn install_agy(home: &Path, dry_run: bool) -> Result<InstallOutcome, String> {
-    let plan = plan_agy_install(home);
+    // T374 F6: resolve once; validate and format the same exe.
+    let exe = windows_powershell_exe();
+    let plan = plan_agy_install_with_exe(home, &exe);
+    reject_unsafe_agy_paths(&plan.wrapper_path, &exe)?;
     if dry_run {
         return Ok(InstallOutcome::DryRun { plan });
     }
@@ -2732,7 +2794,11 @@ mod tests {
 
         let out = install_agy(home, false).expect("install");
         assert!(matches!(out, InstallOutcome::Installed { .. }));
-        let expected = windows_powershell_shell_command(&agy_wrapper_path(home));
+        let expected = agy_command_line(&agy_wrapper_path(home));
+        assert!(
+            !expected.contains('"'),
+            "agy line must have no quotes: {expected}"
+        );
 
         let ide: Value =
             serde_json::from_str(&std::fs::read_to_string(agy_ide_hooks_path(home)).expect("ide"))
@@ -2751,6 +2817,98 @@ mod tests {
             .as_str()
             .expect("bundle cmd");
         assert_eq!(bundle_cmd, expected);
+    }
+
+    #[test]
+    fn agy_command_line__plain_wrapper__file_argument_unquoted() {
+        let _sr = ai_brains_core::temp_env::TempEnv::set("SystemRoot", r"Z:\Win");
+        let line = agy_command_line(Path::new(r"C:\hooks\agy-stop.ps1"));
+        assert!(
+            line.starts_with(r"Z:\Win\System32\WindowsPowerShell\v1.0\powershell.exe "),
+            "{line}"
+        );
+        assert!(line.contains(r"-File C:\hooks\agy-stop.ps1"), "{line}");
+        assert!(!line.contains('"'), "{line}");
+    }
+
+    fn assert_agy_refused_zero_writes(home: &Path, needle: &str) {
+        for dry_run in [false, true] {
+            let err = match install_agy(home, dry_run) {
+                Err(e) => e,
+                Ok(_) => panic!("expected Err (dry_run={dry_run})"),
+            };
+            assert!(err.contains("contains whitespace or quote"), "{err}");
+            assert!(err.contains(needle), "{err}");
+        }
+        assert!(!agy_ide_hooks_path(home).exists());
+        assert!(!agy_wrapper_path(home).exists());
+    }
+
+    #[test]
+    fn install_agy__wrapper_path_whitespace__refuses_zero_writes() {
+        let dir = tempdir().expect("tempdir");
+        let home = dir.path().join("Jane Doe");
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let _sr = ai_brains_core::temp_env::TempEnv::set("SystemRoot", r"Z:\Win");
+        assert_agy_refused_zero_writes(&home, "wrapper");
+    }
+
+    #[test]
+    fn install_agy__systemroot_whitespace__refuses_zero_writes() {
+        let dir = tempdir().expect("tempdir");
+        let _sr = ai_brains_core::temp_env::TempEnv::set("SystemRoot", r"Z:\Win Dir");
+        assert_agy_refused_zero_writes(dir.path(), "powershell exe");
+    }
+
+    #[test]
+    fn install_agy__quote_in_path__refuses_zero_writes() {
+        // SystemRoot with `"`: nothing quoted is ever created on disk.
+        let dir = tempdir().expect("tempdir");
+        let _sr = ai_brains_core::temp_env::TempEnv::set("SystemRoot", r#"Z:\Win"Dir"#);
+        assert_agy_refused_zero_writes(dir.path(), "powershell exe");
+        // Synthetic wrapper with `"` goes straight to the in-memory check.
+        let err = reject_unsafe_agy_paths(Path::new(r#"C:\Users\Jane"Doe\agy-stop.ps1"#), r"Z:\ok")
+            .expect_err("quote refused");
+        assert!(
+            err.contains("contains whitespace or quote") && err.contains("wrapper"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn reject_unsafe_agy_paths__both_bad__names_wrapper_first() {
+        let err =
+            reject_unsafe_agy_paths(Path::new(r"C:\a b\w.ps1"), r"Z:\x y").expect_err("refused");
+        assert!(err.contains("wrapper"), "{err}");
+    }
+
+    #[test]
+    fn reject_unsafe_agy_paths__shell_metacharacter__refused() {
+        for ch in [
+            '&', '|', '<', '>', '(', ')', '^', '%', '!', '\'', '$', ';', '`', '{', '}', '[', ']',
+            '#',
+        ] {
+            let wrapper = format!(r"C:\a{ch}b\w.ps1");
+            let err = reject_unsafe_agy_paths(Path::new(&wrapper), r"Z:\ok").expect_err("refused");
+            assert!(
+                err.contains("contains shell metacharacter") && err.contains("wrapper"),
+                "{ch}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_agy_path_refusal__controlled_prefixes_only() {
+        assert!(is_agy_path_refusal(
+            "agy hook path contains whitespace or quote: wrapper C:\\a b"
+        ));
+        assert!(is_agy_path_refusal(
+            "agy hook path contains shell metacharacter: powershell exe Z:\\a&b"
+        ));
+        assert!(!is_agy_path_refusal(
+            "refuse rewrite corrupt harness prefs at C:\\x"
+        ));
+        assert!(!is_agy_path_refusal("io error: access denied"));
     }
 
     #[test]
