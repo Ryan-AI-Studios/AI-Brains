@@ -441,7 +441,332 @@ fn preflight_summary_json__install_hooks_present_opencode__stdout_pure_stderr_in
 }
 
 // ---------------------------------------------------------------------------
-// AC13 — uppercase JSON format
+// T374 AC10 - install-hooks refusal continuation, one JSON, exit 1
+// ---------------------------------------------------------------------------
+
+fn seed_present_harnesses(home: &Path) {
+    fs::create_dir_all(home.join(".gemini").join("config")).expect("agy config dir");
+    fs::create_dir_all(home.join(".grok")).expect("grok dir");
+    fs::create_dir_all(home.join(".config").join("opencode")).expect("opencode dir");
+}
+
+fn run_preflight_install_json(
+    vault: &Path,
+    home: &Path,
+    system_root: &str,
+    install: bool,
+    cwd: Option<&Path>,
+) -> (i32, String, String) {
+    let mut cmd = hermetic();
+    cmd.env("USERPROFILE", home);
+    cmd.env("HOME", home);
+    cmd.env("PATH", "");
+    cmd.env("SystemRoot", system_root);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.arg("--no-project-context")
+        .arg("--vault-path")
+        .arg(vault)
+        .arg("preflight")
+        .arg("--summary")
+        .arg("--format")
+        .arg("json");
+    if install {
+        cmd.arg("--install-hooks");
+    }
+    let out = cmd.output().expect("preflight");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn preflight_summary_json__agy_refusal__continues_with_one_json_exit_1() {
+    let dir = tempdir().unwrap();
+    let vault = dir.path().join("vault.db");
+    init_vault(&vault);
+    let home = dir.path().join("Jane Doe");
+    fs::create_dir_all(&home).unwrap();
+    seed_present_harnesses(&home);
+
+    let (code, stdout, stderr) =
+        run_preflight_install_json(&vault, &home, r"C:\Windows", true, Some(dir.path()));
+
+    assert_eq!(code, 1, "AGY path refusal must exit 1; stderr={stderr}");
+    let v = parse_summary_json(&stdout);
+    // Existing api_version 1 + project/null/omission contract, no harness-state fields.
+    assert_eq!(v["api_version"], "1");
+    assert_eq!(v["scope"], "none");
+    assert!(v["project_id"].is_null(), "{v}");
+    assert!(
+        v.get("projects").is_none(),
+        "scope none omits projects: {v}"
+    );
+    assert!(
+        v.get("capture_vault_sessions").is_none(),
+        "scope none omits capture_vault_sessions: {v}"
+    );
+    assert!(
+        v.get("in_context_project_span").is_none(),
+        "non-global omits project span: {v}"
+    );
+    for invented in [
+        "harnesses",
+        "installs",
+        "installed",
+        "hooks",
+        "wiring",
+        "install_result",
+    ] {
+        assert!(
+            v.get(invented).is_none(),
+            "summary must not invent harness-state field {invented}: {v}"
+        );
+    }
+    let lower = stdout.to_ascii_lowercase();
+    assert!(
+        !lower.contains("install failed") && !lower.contains("installed ready harness"),
+        "install chatter must not leak to stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("--- AI-Brains Preflight Summary ---"),
+        "no human banner on stdout: {stdout}"
+    );
+
+    // AGY error and later statuses are on stderr only.
+    assert!(
+        stderr.contains("install failed: agy hook path contains whitespace or quote"),
+        "AGY diagnostic on stderr: {stderr}"
+    );
+    assert!(
+        stderr.to_ascii_lowercase().contains("grok")
+            && stderr.to_ascii_lowercase().contains("opencode"),
+        "later harness statuses on stderr: {stderr}"
+    );
+
+    // Later harnesses install; AGY mutates nothing.
+    assert!(
+        home.join(".grok")
+            .join("hooks")
+            .join("ai-brains.json")
+            .is_file(),
+        "grok must install after the refusal: {stderr}"
+    );
+    assert!(
+        home.join(".config")
+            .join("opencode")
+            .join("plugins")
+            .join("ai-brains-capture.js")
+            .is_file(),
+        "opencode must install after the refusal: {stderr}"
+    );
+    assert!(
+        !home
+            .join(".gemini")
+            .join("config")
+            .join("hooks.json")
+            .exists()
+            && !home
+                .join(".ai-brains")
+                .join("hooks")
+                .join("agy-stop.ps1")
+                .exists(),
+        "AGY must have zero mutation: {stderr}"
+    );
+}
+
+#[test]
+fn preflight_summary_json__json_without_install_hooks__zero_writes() {
+    let dir = tempdir().unwrap();
+    let vault = dir.path().join("vault.db");
+    init_vault(&vault);
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    seed_present_harnesses(&home);
+
+    let (code, stdout, stderr) =
+        run_preflight_install_json(&vault, &home, r"C:\Windows", false, Some(dir.path()));
+    assert_eq!(
+        code, 0,
+        "non-interactive JSON must not fail: stderr={stderr}"
+    );
+    parse_summary_json(&stdout);
+    assert!(
+        !home
+            .join(".grok")
+            .join("hooks")
+            .join("ai-brains.json")
+            .exists(),
+        "no install without --install-hooks: {stderr}"
+    );
+    assert!(
+        !home
+            .join(".config")
+            .join("opencode")
+            .join("plugins")
+            .join("ai-brains-capture.js")
+            .exists(),
+        "no opencode install without --install-hooks: {stderr}"
+    );
+    assert!(
+        !home
+            .join(".gemini")
+            .join("config")
+            .join("hooks.json")
+            .exists(),
+        "no AGY install without --install-hooks: {stderr}"
+    );
+}
+
+/// T374 AC10b: synthetic whitespace `SystemRoot` that still lets the Windows
+/// loader find system DLLs (SQLCipher's OpenSSL provider needs `System32`).
+/// A junction is Windows-only; other hosts do not consult `SystemRoot` for DLLs.
+fn whitespace_system_root(base: &Path) -> std::path::PathBuf {
+    let sr = base.join("Win Dir");
+    fs::create_dir_all(&sr).unwrap();
+    #[cfg(windows)]
+    {
+        let system32 = sr.join("System32");
+        if !system32.exists() {
+            let real = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&system32)
+                .arg(Path::new(&real).join("System32"))
+                .status()
+                .expect("mklink junction");
+            assert!(
+                status.success(),
+                "System32 junction is required for SQLCipher DLL loading"
+            );
+        }
+    }
+    sr
+}
+
+/// T374 AC10b - same supported relative home + restored snapshots; only `SystemRoot`
+/// differs (supported vs whitespace exe). Exactly one whole stdout JSON per run and
+/// identical stdout bytes; stderr carries install diagnostics.
+#[test]
+fn preflight_summary_json__systemroot_pair__identical_stdout_exit_0_vs_1() {
+    let supported = common::RelativeHarnessHome::new();
+    let refused = common::RelativeHarnessHome::new();
+    seed_present_harnesses(supported.home());
+    seed_present_harnesses(refused.home());
+    let refused_root = whitespace_system_root(refused.cwd());
+
+    let vault_a = supported.cwd().join("vault.db");
+    let vault_b = refused.cwd().join("vault.db");
+    init_vault(&vault_a);
+    init_vault(&vault_b);
+
+    let (ok_code, ok_stdout, ok_stderr) = {
+        let mut cmd = hermetic();
+        supported.apply(&mut cmd);
+        cmd.env("SystemRoot", r"C:\Windows");
+        cmd.arg("--no-project-context")
+            .arg("--vault-path")
+            .arg(&vault_a)
+            .args([
+                "preflight",
+                "--summary",
+                "--format",
+                "json",
+                "--install-hooks",
+            ]);
+        let out = cmd.output().expect("supported run");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (bad_code, bad_stdout, bad_stderr) = {
+        let mut cmd = hermetic();
+        refused.apply(&mut cmd);
+        cmd.env("SystemRoot", &refused_root);
+        cmd.arg("--no-project-context")
+            .arg("--vault-path")
+            .arg(&vault_b)
+            .args([
+                "preflight",
+                "--summary",
+                "--format",
+                "json",
+                "--install-hooks",
+            ]);
+        let out = cmd.output().expect("refused run");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    assert_eq!(ok_code, 0, "supported exe must exit 0; stderr={ok_stderr}");
+    assert_eq!(
+        bad_code, 1,
+        "whitespace exe must exit 1; stderr={bad_stderr}"
+    );
+    parse_summary_json(&ok_stdout);
+    parse_summary_json(&bad_stdout);
+    assert_eq!(
+        ok_stdout, bad_stdout,
+        "summary bytes must be identical; only SystemRoot differs"
+    );
+    assert!(
+        bad_stderr.contains("powershell exe") && bad_stderr.contains("whitespace or quote"),
+        "refused run names the PowerShell exe: {bad_stderr}"
+    );
+    assert!(
+        !bad_stdout.to_ascii_lowercase().contains("install failed"),
+        "install diagnostics stay off stdout: {bad_stdout}"
+    );
+    // Later installers write in both runs; AGY installs only under the supported exe.
+    for home in [supported.home(), refused.home()] {
+        assert!(
+            home.join(".grok")
+                .join("hooks")
+                .join("ai-brains.json")
+                .is_file(),
+            "grok later-installer artifact missing under {}",
+            home.display()
+        );
+        assert!(
+            home.join(".config")
+                .join("opencode")
+                .join("plugins")
+                .join("ai-brains-capture.js")
+                .is_file(),
+            "opencode later-installer artifact missing under {}",
+            home.display()
+        );
+    }
+    assert!(
+        supported
+            .home()
+            .join(".gemini")
+            .join("config")
+            .join("hooks.json")
+            .is_file(),
+        "supported run installs AGY"
+    );
+    assert!(
+        !refused
+            .home()
+            .join(".gemini")
+            .join("config")
+            .join("hooks.json")
+            .exists(),
+        "refused run must not install AGY"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AC13 - uppercase JSON format
 // ---------------------------------------------------------------------------
 
 #[test]

@@ -195,6 +195,69 @@ pub fn hermetic_cmd_with_ids(vault: &Path, project_id: &str, session_id: &str) -
     cmd
 }
 
+/// T374 F11: portable harness filesystem fixture.
+///
+/// The child process runs with cwd = `<tempdir>/T374 Temp Parent` and
+/// HOME/USERPROFILE = the *relative* path `home`. The AGY `-File` line therefore
+/// never inherits whitespace from the temp root, while all assertions still use
+/// the absolute [`RelativeHarnessHome::home`] path.
+pub struct RelativeHarnessHome {
+    _root: tempfile::TempDir,
+    cwd: PathBuf,
+    home: PathBuf,
+}
+
+impl Default for RelativeHarnessHome {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RelativeHarnessHome {
+    pub fn new() -> Self {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cwd = root.path().join("T374 Temp Parent");
+        let home = cwd.join("home");
+        std::fs::create_dir_all(&home).expect("home dir");
+        Self {
+            _root: root,
+            cwd,
+            home,
+        }
+    }
+
+    /// Same relative-home fixture with a normal (no-whitespace) parent directory.
+    pub fn new_plain() -> Self {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cwd = root.path().to_path_buf();
+        let home = cwd.join("home");
+        std::fs::create_dir_all(&home).expect("home dir");
+        Self {
+            _root: root,
+            cwd,
+            home,
+        }
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Apply relative home + supported synthetic `SystemRoot` + scrubbed `PATH`.
+    /// Callers may override `SystemRoot` afterwards (later env wins).
+    pub fn apply(&self, cmd: &mut Command) {
+        cmd.env("USERPROFILE", Path::new("home"));
+        cmd.env("HOME", Path::new("home"));
+        cmd.env("PATH", "");
+        cmd.env("SystemRoot", r"Z:\Win");
+        cmd.current_dir(&self.cwd);
+    }
+}
+
 fn strip_ambient(cmd: &mut Command) {
     for key in AMBIENT_DENYLIST {
         cmd.env_remove(key);

@@ -1,4 +1,10 @@
 //! AGY install/uninstall writer: hooks.json merge + wrapper (F15, F28, F36, F37).
+//!
+//! T374: the AGY `-File` wrapper path is emitted **unquoted** (the runner passes a
+//! quoted path through verbatim). Before any write or dry-run success, install
+//! refuses whitespace/quote or shell-metacharacter paths and names the wrapper
+//! first, then the resolved PowerShell exe. Bulk callers continue only for these
+//! two controlled prefixes via [`is_agy_path_refusal`] and exit 1 afterwards.
 
 use super::detect::{HarnessId, join_rel, resolve_on_path};
 use super::prefs::{MANAGED_KEY, load_prefs, save_prefs};
@@ -1993,105 +1999,31 @@ pub fn uninstall_pending(id: HarnessId) -> UninstallOutcome {
 #[allow(clippy::disallowed_methods, non_snake_case)]
 mod tests {
     use super::*;
+    use crate::harness::prefs::HarnessHookPrefs;
     use tempfile::tempdir;
 
-    #[test]
-    fn install_agy__dry_run__zero_writes() {
-        // AC4
-        let dir = tempdir().expect("tempdir");
-        let home = dir.path();
-        let before: Vec<_> = walk_files(home);
-        let out = install_agy(home, true).expect("dry-run");
-        match out {
-            InstallOutcome::DryRun { plan } => {
-                assert!(plan.hooks_path.starts_with(home));
-                assert!(plan.wrapper_path.starts_with(home));
-                assert!(plan.command_line.contains("powershell.exe"));
-                assert!(plan.command_line.contains("-File"));
-            }
-            other => panic!("expected DryRun, got {other:?}"),
-        }
-        let after: Vec<_> = walk_files(home);
-        assert_eq!(before, after, "dry-run must not write files");
-    }
-
-    #[test]
-    fn install_agy__real__merges_and_idempotent() {
-        // AC3 / AC13
-        let dir = tempdir().expect("tempdir");
-        let home = dir.path();
-        let hooks = agy_hooks_soot_path(home);
-        std::fs::create_dir_all(hooks.parent().unwrap()).expect("mkdir");
-        std::fs::write(&hooks, br#"{"foreign-hook":{"Stop":[]}}"#).expect("seed");
-
-        let out1 = install_agy(home, false).expect("install");
-        assert!(matches!(out1, InstallOutcome::Installed { .. }));
-
-        let raw = std::fs::read_to_string(&hooks).expect("read");
-        let v: Value = serde_json::from_str(&raw).expect("json");
-        assert!(v.get("foreign-hook").is_some(), "foreign preserved");
-        assert!(v.get("ai-brains-capture").is_some(), "managed present");
-        let cmd = v["ai-brains-capture"]["Stop"][0]["command"]
-            .as_str()
-            .expect("command");
-        assert!(cmd.contains("agy-stop.ps1"));
-        assert!(agy_wrapper_path(home).is_file());
-
-        // Idempotent re-run
-        let out2 = install_agy(home, false).expect("reinstall");
-        assert!(matches!(out2, InstallOutcome::Installed { .. }));
-        let raw2 = std::fs::read_to_string(&hooks).expect("read2");
-        let v2: Value = serde_json::from_str(&raw2).expect("json2");
-        assert!(v2.get("foreign-hook").is_some());
-        assert_eq!(
-            v2.as_object()
-                .unwrap()
-                .keys()
-                .filter(|k| *k == "ai-brains-capture")
-                .count(),
-            1
-        );
-
-        let prefs = load_prefs(home);
-        assert!(prefs.entry(HarnessId::Agy).unwrap().installed_at.is_some());
-    }
-
-    #[test]
-    fn install_agy__corrupt_hooks__refuse_unchanged() {
-        // AC21
-        let dir = tempdir().expect("tempdir");
-        let home = dir.path();
-        let hooks = agy_hooks_soot_path(home);
-        std::fs::create_dir_all(hooks.parent().unwrap()).expect("mkdir");
-        let original = b"{ not valid json !!";
-        std::fs::write(&hooks, original).expect("write");
-        let out = install_agy(home, false).expect("call");
-        match out {
-            InstallOutcome::Refused { path, reason } => {
-                assert_eq!(path, hooks);
-                assert!(
-                    reason.contains("refused") || reason.contains("parse"),
-                    "{reason}"
-                );
-            }
-            other => panic!("expected Refused, got {other:?}"),
-        }
-        assert_eq!(std::fs::read(&hooks).expect("read"), original);
-        assert!(!agy_wrapper_path(home).exists());
-    }
+    // T374 F11: AGY positive filesystem coverage lives in
+    // `tests/harness_wiring_activation.rs` using a child cwd + relative home, so
+    // this unit module keeps only pure helpers and direct-seeded uninstall cases.
 
     #[test]
     fn uninstall_agy__removes_managed_keeps_foreign_clears_prefs() {
-        // AC23
+        // AC23 - seed artifacts directly (no install) so the case is independent
+        // of the process temp root's path characters.
         let dir = tempdir().expect("tempdir");
         let home = dir.path();
-        install_agy(home, false).expect("install");
-        // Add foreign after install by re-merging manually
         let hooks = agy_hooks_soot_path(home);
-        let mut map = load_hooks_map(&hooks).expect("load");
+        std::fs::create_dir_all(hooks.parent().unwrap()).expect("mkdir");
+        let mut map = Map::new();
+        merge_agy_hooks_map(&mut map, &agy_command_line(&agy_wrapper_path(home)));
         map.insert("foreign".to_string(), serde_json::json!({"Stop":[]}));
         let body = serde_json::to_string_pretty(&Value::Object(map)).unwrap();
         atomic_write_str(&hooks, &body).unwrap();
+        let wrapper = agy_wrapper_path(home);
+        atomic_write_str(&wrapper, "seed wrapper").unwrap();
+        let mut prefs = HarnessHookPrefs::default();
+        prefs.mark_installed(HarnessId::Agy, "2026-01-01T00:00:00Z", "test");
+        save_prefs(home, &prefs).expect("seed prefs");
 
         let out = uninstall_agy(home, false).expect("uninstall");
         assert!(matches!(out, UninstallOutcome::Removed { .. }));
@@ -2481,13 +2413,6 @@ mod tests {
             !body.contains("& $ai.Source 'agy-hook' '--payload' $payload\n    exit 0"),
             "unredirected agy-hook invocation would leak human prose to stdout"
         );
-        // Install path embeds the same body
-        let dir = tempdir().expect("tempdir");
-        let home = dir.path();
-        install_agy(home, false).expect("install");
-        let wrapper = std::fs::read_to_string(agy_wrapper_path(home)).expect("read wrapper");
-        assert!(wrapper.contains(allow));
-        assert!(wrapper.contains("2>&1") || wrapper.contains("hookOut"));
     }
 
     #[test]
@@ -2785,41 +2710,6 @@ mod tests {
     }
 
     #[test]
-    fn install_agy__hooks_command__absolute_windows_powershell() {
-        let dir = tempdir().expect("tempdir");
-        let home = dir.path();
-        let _sr = ai_brains_core::temp_env::TempEnv::set("SystemRoot", r"Z:\Win");
-        let cli = home.join(".gemini").join("antigravity-cli");
-        std::fs::create_dir_all(&cli).expect("mkdir cli");
-
-        let out = install_agy(home, false).expect("install");
-        assert!(matches!(out, InstallOutcome::Installed { .. }));
-        let expected = agy_command_line(&agy_wrapper_path(home));
-        assert!(
-            !expected.contains('"'),
-            "agy line must have no quotes: {expected}"
-        );
-
-        let ide: Value =
-            serde_json::from_str(&std::fs::read_to_string(agy_ide_hooks_path(home)).expect("ide"))
-                .expect("ide json");
-        let ide_cmd = ide["ai-brains-capture"]["Stop"][0]["command"]
-            .as_str()
-            .expect("ide cmd");
-        assert_eq!(ide_cmd, expected);
-
-        let bundle = agy_cli_plugin_dir(home).expect("bundle dir");
-        let bundle_v: Value = serde_json::from_str(
-            &std::fs::read_to_string(bundle.join("hooks.json")).expect("bundle"),
-        )
-        .expect("bundle json");
-        let bundle_cmd = bundle_v["ai-brains-capture"]["Stop"][0]["command"]
-            .as_str()
-            .expect("bundle cmd");
-        assert_eq!(bundle_cmd, expected);
-    }
-
-    #[test]
     fn agy_command_line__plain_wrapper__file_argument_unquoted() {
         let _sr = ai_brains_core::temp_env::TempEnv::set("SystemRoot", r"Z:\Win");
         let line = agy_command_line(Path::new(r"C:\hooks\agy-stop.ps1"));
@@ -2855,17 +2745,17 @@ mod tests {
 
     #[test]
     fn install_agy__systemroot_whitespace__refuses_zero_writes() {
-        let dir = tempdir().expect("tempdir");
+        // Exe-only refusal: use a synthetic supported relative home so the wrapper
+        // check cannot preempt the exe check on a whitespace temp root (F11).
         let _sr = ai_brains_core::temp_env::TempEnv::set("SystemRoot", r"Z:\Win Dir");
-        assert_agy_refused_zero_writes(dir.path(), "powershell exe");
+        assert_agy_refused_zero_writes(Path::new("t374-synthetic-home"), "powershell exe");
     }
 
     #[test]
     fn install_agy__quote_in_path__refuses_zero_writes() {
         // SystemRoot with `"`: nothing quoted is ever created on disk.
-        let dir = tempdir().expect("tempdir");
         let _sr = ai_brains_core::temp_env::TempEnv::set("SystemRoot", r#"Z:\Win"Dir"#);
-        assert_agy_refused_zero_writes(dir.path(), "powershell exe");
+        assert_agy_refused_zero_writes(Path::new("t374-synthetic-home"), "powershell exe");
         // Synthetic wrapper with `"` goes straight to the in-memory check.
         let err = reject_unsafe_agy_paths(Path::new(r#"C:\Users\Jane"Doe\agy-stop.ps1"#), r"Z:\ok")
             .expect_err("quote refused");
@@ -2934,88 +2824,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn install_agy__with_cli_dir__writes_ide_and_bundle_not_toplevel() {
-        let dir = tempdir().expect("tempdir");
-        let home = dir.path();
-        let cli = home.join(".gemini").join("antigravity-cli");
-        std::fs::create_dir_all(&cli).expect("mkdir cli");
-
-        let out = install_agy(home, false).expect("install");
-        assert!(matches!(out, InstallOutcome::Installed { .. }));
-
-        let ide = agy_ide_hooks_path(home);
-        assert!(ide.is_file(), "IDE config/hooks.json must exist");
-        let raw = std::fs::read_to_string(&ide).expect("read ide");
-        let v: Value = serde_json::from_str(&raw).expect("json");
-        assert!(v.get("ai-brains-capture").is_some());
-
-        let bundle = agy_cli_plugin_dir(home).expect("bundle dir");
-        let plugin_json = bundle.join("plugin.json");
-        let bundle_hooks = bundle.join("hooks.json");
-        assert!(plugin_json.is_file());
-        assert!(bundle_hooks.is_file());
-
-        let plugin: Value =
-            serde_json::from_str(&std::fs::read_to_string(&plugin_json).expect("plugin"))
-                .expect("plugin json");
-        let name = plugin["name"].as_str().expect("name");
-        assert_eq!(name, "ai-brains-capture");
-        assert!(
-            name.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-            "AC19 name must match ^[a-zA-Z0-9-_]+$: {name}"
-        );
-        assert_eq!(
-            plugin["$schema"].as_str(),
-            Some("https://antigravity.google/schemas/v1/plugin.json")
-        );
-
-        let bundle_v: Value =
-            serde_json::from_str(&std::fs::read_to_string(&bundle_hooks).expect("hooks"))
-                .expect("bundle hooks json");
-        let ide_cmd = v["ai-brains-capture"]["Stop"][0]["command"]
-            .as_str()
-            .expect("ide cmd");
-        let bundle_cmd = bundle_v["ai-brains-capture"]["Stop"][0]["command"]
-            .as_str()
-            .expect("bundle cmd");
-        assert_eq!(ide_cmd, bundle_cmd, "bundle Stop command must match IDE");
-
-        assert!(
-            !cli.join("hooks.json").exists(),
-            "must not write undocumented top-level antigravity-cli/hooks.json"
-        );
-        assert_eq!(
-            super::super::wiring::probe_wiring(HarnessId::Agy, home, true),
-            super::super::wiring::WiringStatus::Ok
-        );
-    }
-
-    #[test]
-    fn install_agy__without_cli_dir__only_ide_config() {
-        let dir = tempdir().expect("tempdir");
-        let home = dir.path();
-        let out = install_agy(home, false).expect("install");
-        assert!(matches!(out, InstallOutcome::Installed { .. }));
-        assert!(agy_ide_hooks_path(home).is_file());
-        assert!(agy_wrapper_path(home).is_file());
-        assert!(
-            !home.join(".gemini").join("antigravity-cli").exists(),
-            "must not create antigravity-cli"
-        );
-        assert!(
-            !home
-                .join(".gemini")
-                .join("antigravity-cli")
-                .join("plugins")
-                .exists()
-        );
-        assert!(agy_cli_plugin_dir(home).is_none());
-    }
+    // T374 F11: AGY with/without CLI-dir filesystem coverage moved to
+    // `tests/harness_wiring_activation.rs` (relative home + child cwd).
 
     #[test]
     fn uninstall_agy__removes_bundle_keeps_sibling_plugin() {
+        // T374 F11: seed artifacts directly; uninstall is the subject, not install.
         let dir = tempdir().expect("tempdir");
         let home = dir.path();
         let cli = home.join(".gemini").join("antigravity-cli");
@@ -3024,12 +2838,27 @@ mod tests {
         std::fs::write(sibling.join("plugin.json"), br#"{"name":"other-plugin"}"#)
             .expect("sibling plugin");
 
-        install_agy(home, false).expect("install");
         let hooks = agy_ide_hooks_path(home);
-        let mut map = load_hooks_map(&hooks).expect("load");
+        std::fs::create_dir_all(hooks.parent().unwrap()).expect("mkdir hooks");
+        let mut map = Map::new();
+        merge_agy_hooks_map(&mut map, &agy_command_line(&agy_wrapper_path(home)));
         map.insert("foreign".to_string(), serde_json::json!({"Stop":[]}));
-        let body = serde_json::to_string_pretty(&Value::Object(map)).unwrap();
-        atomic_write_str(&hooks, &body).unwrap();
+        atomic_write_str(
+            &hooks,
+            &serde_json::to_string_pretty(&Value::Object(map)).unwrap(),
+        )
+        .unwrap();
+        atomic_write_str(&agy_wrapper_path(home), "seed wrapper").unwrap();
+
+        let bundle = cli.join("plugins").join("ai-brains-capture");
+        std::fs::create_dir_all(&bundle).expect("mkdir bundle");
+        std::fs::write(
+            bundle.join("plugin.json"),
+            br#"{"name":"ai-brains-capture"}"#,
+        )
+        .expect("bundle plugin");
+        std::fs::write(bundle.join("hooks.json"), br#"{"ai-brains-capture":{}}"#)
+            .expect("bundle hooks");
 
         let out = uninstall_agy(home, false).expect("uninstall");
         assert!(matches!(out, UninstallOutcome::Removed { .. }));
@@ -3040,7 +2869,6 @@ mod tests {
         assert!(v.get("foreign").is_some());
         assert!(!agy_wrapper_path(home).exists());
 
-        let bundle = cli.join("plugins").join("ai-brains-capture");
         assert!(!bundle.exists(), "our bundle dir must be removed");
         assert!(sibling.is_dir(), "sibling plugin must remain");
         assert!(

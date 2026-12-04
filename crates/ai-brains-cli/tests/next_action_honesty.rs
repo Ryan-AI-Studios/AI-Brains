@@ -12,11 +12,10 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
 
-fn hermetic_harness_cmd(home: &Path) -> assert_cmd::Command {
+/// T374 F11: relative `home` + child cwd under `T374 Temp Parent`.
+fn harness_cmd(case: &common::RelativeHarnessHome) -> assert_cmd::Command {
     let mut cmd = common::hermetic_bin_no_key();
-    cmd.env("USERPROFILE", home);
-    cmd.env("HOME", home);
-    cmd.env("PATH", "");
+    case.apply(&mut cmd);
     cmd
 }
 
@@ -153,8 +152,8 @@ fn example_line(stderr: &str) -> String {
 // AC2 / AC3 / AC9 — all five present + wiring=ok
 // ---------------------------------------------------------------------------
 
-fn install_all_ready(home: &Path) {
-    let out = hermetic_harness_cmd(home)
+fn install_all_ready(case: &common::RelativeHarnessHome) {
+    let out = harness_cmd(case)
         .args(["harness", "install", "--harness", "all-ready", "--yes"])
         .output()
         .expect("all-ready --yes");
@@ -169,11 +168,10 @@ fn install_all_ready(home: &Path) {
 
 #[test]
 fn harness_status__all_ok__omits_self_next() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    install_all_ready(home);
+    let case = common::RelativeHarnessHome::new();
+    install_all_ready(&case);
 
-    let out = hermetic_harness_cmd(home)
+    let out = harness_cmd(&case)
         .args(["harness", "status"])
         .output()
         .expect("harness status");
@@ -192,11 +190,10 @@ fn harness_status__all_ok__omits_self_next() {
 
 #[test]
 fn harness_status__all_ok__json_next_action_none() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    install_all_ready(home);
+    let case = common::RelativeHarnessHome::new();
+    install_all_ready(&case);
 
-    let out = hermetic_harness_cmd(home)
+    let out = harness_cmd(&case)
         .args(["harness", "status", "--format", "json"])
         .output()
         .expect("harness status json");
@@ -229,11 +226,10 @@ fn harness_status__all_ok__json_next_action_none() {
 
 #[test]
 fn harness_status__all_ok__omits_ready_trailers() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    install_all_ready(home);
+    let case = common::RelativeHarnessHome::new();
+    install_all_ready(&case);
 
-    let out = hermetic_harness_cmd(home)
+    let out = harness_cmd(&case)
         .args(["harness", "status"])
         .output()
         .expect("harness status");
@@ -251,11 +247,11 @@ fn harness_status__all_ok__omits_ready_trailers() {
 
 #[test]
 fn harness_status__present_missing__next_is_install() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
+    let case = common::RelativeHarnessHome::new();
+    let home = case.home();
     fs::create_dir_all(home.join(".grok")).expect("present grok home");
 
-    let out = hermetic_harness_cmd(home)
+    let out = harness_cmd(&case)
         .args(["harness", "status"])
         .output()
         .expect("harness status missing");
@@ -276,7 +272,7 @@ fn harness_status__present_missing__next_is_install() {
         "AC9 sibling: missing id still prints install remediator; got: {stdout}"
     );
 
-    let json_out = hermetic_harness_cmd(home)
+    let json_out = harness_cmd(&case)
         .args(["harness", "status", "--format", "json"])
         .output()
         .expect("harness status json missing");
@@ -300,9 +296,8 @@ fn harness_status__present_missing__next_is_install() {
 
 #[test]
 fn harness_install__success__next_is_status() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    let out = hermetic_harness_cmd(home)
+    let case = common::RelativeHarnessHome::new();
+    let out = harness_cmd(&case)
         .args(["harness", "install", "--harness", "grok", "--yes"])
         .output()
         .expect("grok --yes");

@@ -4,7 +4,9 @@ use crate::commands::governed_common::{
     DISCOVERY_CAP_LABELS, LIST_RECALL_QUERY, POLICY_BOOTSTRAP_SOOT_SHORT, discovery_active_count,
     resolve_principal,
 };
-use crate::commands::harness::{PromptDecision, interpret_consent_answer, should_prompt_install};
+use crate::commands::harness::{
+    PromptDecision, agy_continuation_reason, interpret_consent_answer, should_prompt_install,
+};
 use crate::commands::project::{
     GitIdentity, collect_git_identity, resolve_path_alias_for_location, shell_project_id_captured,
 };
@@ -1389,10 +1391,8 @@ fn append_harness_summary_and_maybe_prompt(
                     )
                     .or_else(|e| {
                         let msg = e.to_string();
-                        if hid == HarnessId::Agy
-                            && crate::harness::install::is_agy_path_refusal(&msg)
-                        {
-                            agy_path_refusal = Some(msg);
+                        if let Some(reason) = agy_continuation_reason(hid, &msg) {
+                            agy_path_refusal = Some(reason);
                             Ok(())
                         } else {
                             Err(e)
