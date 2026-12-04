@@ -14,7 +14,7 @@ ai-brains harness install --harness agy --yes
 
 | Location | Role |
 |----------|------|
-| `~/.gemini/config/hooks.json` | Official AGY hooks SOOT — managed key `ai-brains-capture` |
+| `~/.gemini/config/hooks.json` | Official AGY hooks SOOT — managed key `ai-brains-capture`. T374: the `-File` wrapper path is unquoted here and in the CLI plugin bundle `plugins/ai-brains-capture/hooks.json`; install refuses (zero writes) if the wrapper path or `SystemRoot` has whitespace, `"`, or a shell metacharacter (`&`, `|`, `<`, `>`, `(`, `)`, `^`, `%`, `!`, `'`, `$`, `;`, backtick, `{`, `}`, `[`, `]`, `#`). Legitimate profiles such as `O'Brien` cannot install AGY under this bounded policy (T374-R1); relocate the profile or use a supported path. Bulk `all`/`all-ready` continues later harnesses and then exits 1. |
 | `~/.ai-brains/hooks/agy-stop.ps1` | Wrapper: maps Stop → `agy-hook` payload; **stdout = only** `{"decision":"allow"}`; diagnostics on stderr |
 | Brain logs | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` (+ optional `transcript_full.jsonl`, legacy `overview.txt`) |
 

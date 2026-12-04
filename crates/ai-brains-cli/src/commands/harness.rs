@@ -1,6 +1,11 @@
-//! `ai-brains harness` — detect, install, uninstall, reset-decline (T235).
+//! `ai-brains harness` - detect, install, uninstall, reset-decline (T235).
 //!
 //! Vault-path-free: pure fs/env probes; no models/graph.
+//!
+//! T374 exit behavior: a controlled AGY path refusal (unsafe `-File` path or
+//! PowerShell exe) prints its diagnostic, lets bulk `all`/`all-ready` continue
+//! through later harnesses, and then exits 1 without rollback. Any other install
+//! error (I/O, corrupt JSON/prefs) keeps the existing immediate failure.
 
 use crate::commands::governed_common::{self, GovernedResult};
 use crate::harness::{
@@ -85,6 +90,17 @@ pub fn run_status(opts: HarnessStatusOptions) -> GovernedResult {
     Ok(())
 }
 
+/// T374 F7/F8 deterministic classifier seam.
+///
+/// Returns the remembered refusal only for a controlled AGY path refusal. Any other
+/// harness id (including Grok, which installs before AGY in canonical order) or any
+/// non-path AGY error stays fatal, so the classifier cannot be widened to all AGY
+/// errors.
+pub(crate) fn agy_continuation_reason(id: HarnessId, err: &str) -> Option<String> {
+    (id == HarnessId::Agy && crate::harness::install::is_agy_path_refusal(err))
+        .then(|| err.to_string())
+}
+
 pub fn run_install(opts: HarnessInstallOptions) -> GovernedResult {
     let home = resolve_home().ok_or_else(|| {
         std::io::Error::new(
@@ -108,6 +124,8 @@ pub fn run_install(opts: HarnessInstallOptions) -> GovernedResult {
 
     let mut pending_only = true;
     let mut any_ready_attempt = false;
+    // T374 F8: remember an AGY path refusal, continue later harnesses, fail at the end.
+    let mut agy_path_refusal: Option<String> = None;
 
     for id in &ids {
         if id.install_ready() {
@@ -232,6 +250,12 @@ pub fn run_install(opts: HarnessInstallOptions) -> GovernedResult {
                 }
                 Err(e) => {
                     eprintln!("install failed: {e}");
+                    if let Some(reason) = agy_continuation_reason(*id, &e) {
+                        // T374 F8: scoped continuation. Only the controlled path
+                        // refusal continues; every other error stays immediate.
+                        agy_path_refusal = Some(reason);
+                        continue;
+                    }
                     return Err(Box::new(governed_common::GovernedCliError::emitted(
                         governed_common::EXIT_INTERNAL,
                         e,
@@ -275,6 +299,13 @@ pub fn run_install(opts: HarnessInstallOptions) -> GovernedResult {
     if pending_only && !any_ready_attempt && !opts.dry_run {
         // F14 / L7: all-pending → exit 0 + one-line summary
         println!("{}", install_pending_summary(&ids));
+    }
+
+    if let Some(reason) = agy_path_refusal {
+        return Err(Box::new(governed_common::GovernedCliError::emitted(
+            governed_common::EXIT_INTERNAL,
+            reason,
+        )));
     }
 
     Ok(())
@@ -679,5 +710,34 @@ mod tests {
         fn is_under(home: &std::path::Path, target: &std::path::Path) -> bool {
             target.starts_with(home)
         }
+    }
+
+    /// T374 AC8 classifier seam: canonical bulk order is Grok then AGY, so a
+    /// successful Grok result must not make an AGY-only refusal look continuable,
+    /// and the classifier must never swallow a plain AGY install error.
+    #[test]
+    fn agy_continuation_reason__grok_ok_then_agy_path_refusal__only_agy_continues() {
+        let refusal = "agy hook path contains whitespace or quote: wrapper C:\\a b\\w.ps1";
+        // Simulated canonical order: Grok installs first (Ok), then AGY refuses.
+        let grok: Result<(), String> = Ok(());
+        assert!(grok.is_ok());
+        assert_eq!(
+            agy_continuation_reason(HarnessId::Agy, refusal).as_deref(),
+            Some(refusal)
+        );
+        // The same text on Grok is fatal, not a continuation.
+        assert_eq!(agy_continuation_reason(HarnessId::Grok, refusal), None);
+        // Non-path AGY install errors (corrupt prefs / I/O) stay immediate.
+        assert_eq!(
+            agy_continuation_reason(
+                HarnessId::Agy,
+                "refuse rewrite corrupt harness prefs at C:\\x - fix or remove the file, then re-run"
+            ),
+            None
+        );
+        assert_eq!(
+            agy_continuation_reason(HarnessId::Agy, "io error: access denied"),
+            None
+        );
     }
 }

@@ -4,7 +4,9 @@ use crate::commands::governed_common::{
     DISCOVERY_CAP_LABELS, LIST_RECALL_QUERY, POLICY_BOOTSTRAP_SOOT_SHORT, discovery_active_count,
     resolve_principal,
 };
-use crate::commands::harness::{PromptDecision, interpret_consent_answer, should_prompt_install};
+use crate::commands::harness::{
+    PromptDecision, agy_continuation_reason, interpret_consent_answer, should_prompt_install,
+};
 use crate::commands::project::{
     GitIdentity, collect_git_identity, resolve_path_alias_for_location, shell_project_id_captured,
 };
@@ -1341,6 +1343,9 @@ fn append_harness_summary_and_maybe_prompt(
     if gate.install_hooks {
         if let Some(h) = home.as_ref() {
             let mut installed_any = false;
+            // T374 F9: remember a classified AGY path refusal, continue, fail at the end.
+            let mut agy_path_refusal: Option<String> = None;
+            let mut attempted_any = false;
             // T238/T253: OpenCode is install_ready. Claude/Codex writers are on
             // `harness install`; do not expand this --install-hooks loop (hotspot).
             for hid in [HarnessId::Agy, HarnessId::Grok, HarnessId::Opencode] {
@@ -1372,6 +1377,7 @@ fn append_harness_summary_and_maybe_prompt(
                         HarnessId::Opencode => install_opencode(h, false),
                         _ => continue,
                     };
+                    attempted_any = true;
                     report_preflight_install(
                         result,
                         hid.display_name(),
@@ -1382,15 +1388,32 @@ fn append_harness_summary_and_maybe_prompt(
                         ),
                         true,
                         gate.json_mode,
-                    )?;
+                    )
+                    .or_else(|e| {
+                        let msg = e.to_string();
+                        if let Some(reason) = agy_continuation_reason(hid, &msg) {
+                            agy_path_refusal = Some(reason);
+                            Ok(())
+                        } else {
+                            Err(e)
+                        }
+                    })?;
                     installed_any = true;
                 }
             }
-            if !installed_any {
+            if !installed_any && !attempted_any {
                 emit_status(
                     gate.json_mode,
                     "No ready harness present on machine for install-hooks (absent or already ok). next: ai-brains harness status",
                 );
+            }
+            if let Some(reason) = agy_path_refusal {
+                return Err(Box::new(
+                    crate::commands::governed_common::GovernedCliError::emitted(
+                        crate::commands::governed_common::EXIT_INTERNAL,
+                        reason,
+                    ),
+                ));
             }
         } else {
             // Non-empty harness report but no resolvable home (rare) — still not silent.
@@ -1614,6 +1637,32 @@ mod tests {
     use crate::harness::{HarnessStatus, WiringStatus};
     use ai_brains_core::ids::ProjectId;
     use std::str::FromStr;
+
+    #[test]
+    fn report_preflight_install__agy_whitespace_profile__hard_fails_soft_passes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _sr = ai_brains_core::temp_env::TempEnv::set("SystemRoot", r"Z:\Win Dir");
+        let hard = report_preflight_install(
+            install_agy(dir.path(), false),
+            "AGY",
+            "agy",
+            "ok",
+            true,
+            true,
+        );
+        let err = hard.expect_err("--install-hooks must fail").to_string();
+        assert!(err.contains("contains whitespace or quote"), "{err}");
+        let soft = report_preflight_install(
+            install_agy(dir.path(), false),
+            "AGY",
+            "agy",
+            "ok",
+            false,
+            true,
+        );
+        assert!(soft.is_ok(), "auto/ask-once report softly");
+        assert!(!dir.path().join(".gemini").exists(), "zero writes");
+    }
 
     #[test]
     fn format_harness_summary_lines__all_absent__empty() {
