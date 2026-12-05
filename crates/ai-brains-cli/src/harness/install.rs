@@ -2166,6 +2166,16 @@ mod tests {
         assert!(raw.contains("session.idle"));
         assert!(raw.contains("session.status"));
         assert!(raw.contains("statusType"));
+        // T377: 2.4.2 completion arrives as session.step.ended finish=stop.
+        assert!(raw.contains("session.step.ended"));
+        assert!(raw.contains("rawFinish"));
+        assert!(raw.contains("session.execution.succeeded"));
+        assert!(raw.contains("isCompletionEvent"));
+        assert!(raw.contains("list.messages"));
+        assert!(
+            !raw.contains("types: ["),
+            "T377: no event-type filter; it hid step events live"
+        );
         // T375: OpenCode 2.x plugin contract.
         assert!(raw.contains(r#"id: "ai-brains-capture""#));
         assert!(raw.contains("async setup(ctx)"));
