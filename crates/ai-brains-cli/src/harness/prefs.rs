@@ -18,6 +18,10 @@ pub struct HarnessPrefEntry {
     pub install_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_status: Option<String>,
+    /// T376: exact emitted managed stop command recorded at install.
+    /// Additive/optional; older prefs files parse as `None` (presence-only status).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,12 +82,26 @@ impl HarnessHookPrefs {
         e.declined_at = None;
     }
 
+    /// T376: record the exact managed command for post-install drift checks.
+    pub fn mark_installed_with_command(
+        &mut self,
+        id: HarnessId,
+        at: impl Into<String>,
+        version: impl Into<String>,
+        command: impl Into<String>,
+    ) {
+        self.mark_installed(id, at, version);
+        self.entry_mut(id).command = Some(command.into());
+    }
+
     /// Uninstall clears installed_at / last_status (F11 / AC23).
     pub fn mark_uninstalled(&mut self, id: HarnessId) {
         let e = self.entry_mut(id);
         e.installed_at = None;
         e.install_version = None;
         e.last_status = Some("uninstalled".to_string());
+        // T376: never keep a stale command after uninstall.
+        e.command = None;
     }
 
     /// True when user requested install but backend is not ready (F5).
@@ -178,12 +196,49 @@ mod tests {
     #[test]
     fn mark_uninstalled__clears_installed_at() {
         let mut p = HarnessHookPrefs::default();
-        p.mark_installed(HarnessId::Agy, "2026-01-01T00:00:00Z", "0.1.0");
+        p.mark_installed_with_command(
+            HarnessId::Agy,
+            "2026-01-01T00:00:00Z",
+            "0.1.0",
+            "powershell.exe -File x.ps1",
+        );
         assert!(p.entry(HarnessId::Agy).unwrap().installed_at.is_some());
         p.mark_uninstalled(HarnessId::Agy);
         let e = p.entry(HarnessId::Agy).unwrap();
         assert!(e.installed_at.is_none());
+        assert!(
+            e.command.is_none(),
+            "T376 uninstall must clear the recorded command"
+        );
         assert_eq!(e.last_status.as_deref(), Some("uninstalled"));
+    }
+
+    #[test]
+    fn command__roundtrip_and_legacy_none() {
+        let mut p = HarnessHookPrefs::default();
+        p.mark_installed_with_command(HarnessId::Agy, "t", "v", "cmd");
+        let json = serde_json::to_string(&p).expect("serialize");
+        let back: HarnessHookPrefs = serde_json::from_str(&json).expect("roundtrip");
+        assert_eq!(
+            back.entry(HarnessId::Agy).unwrap().command.as_deref(),
+            Some("cmd")
+        );
+
+        // Legacy prefs (no `command`) must parse as None and keep presence-only semantics.
+        let legacy = r#"{"schema_version":1,"auto_install":false,"harnesses":{"agy":{"installed_at":"t","install_version":"v","last_status":"installed"}}}"#;
+        let parsed: HarnessHookPrefs = serde_json::from_str(legacy).expect("legacy prefs");
+        assert!(parsed.entry(HarnessId::Agy).unwrap().command.is_none());
+    }
+
+    #[test]
+    fn command__none_omitted_from_json() {
+        let mut p = HarnessHookPrefs::default();
+        p.mark_installed(HarnessId::Agy, "t", "v");
+        let json = serde_json::to_string(&p).expect("serialize");
+        assert!(
+            !json.contains("\"command\""),
+            "None must be omitted: {json}"
+        );
     }
 
     #[test]
