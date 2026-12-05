@@ -2630,7 +2630,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
-    /// Process an OpenCode plugin hook payload (session.idle → message-only)
+    /// Process an OpenCode plugin hook payload (completion event → message-only)
     #[command(display_order = 54)]
     OpencodeHook {
         /// The JSON payload from the OpenCode capture plugin

@@ -924,7 +924,7 @@ pub fn plan_opencode_install(home: &Path) -> InstallPlan {
         harness: HarnessId::Opencode,
         hooks_path,
         wrapper_path: PathBuf::new(),
-        command_line: "opencode-hook via plugin session.idle".to_string(),
+        command_line: "opencode-hook via plugin completion event".to_string(),
         ready: true,
         pending_track: None,
     }
@@ -959,12 +959,17 @@ pub fn opencode_plugin_js_body(cli_exe: Option<&Path>) -> String {
         r#"{marker}
 // OpenCode 2.x plugin: default export {{ id, setup }} (V1 function exports are rejected).
 // Auto-loaded from ~/.config/opencode/plugins/ (or OPENCODE_CONFIG_DIR/plugins/).
-// Live path: session.idle or session.status idle → parentID skip → in-flight → ctx.session.context
-//   → (F12 fallback) `opencode session export` 120s → opencode-hook.
+// Live path: session.step.ended finish=stop (2.4.2), or session.idle /
+//   session.status idle / session.execution.succeeded → parentID skip → in-flight
+//   → session location → ctx.session.context → (F12 fallback) `opencode session export`
+//   120s → opencode-hook.
 // Fail-open into OpenCode (never throw). Fail-closed child safety on session.get.
 // Batch backstop: ai-brains opencode-import. Temp export files are unlinked after hook.
 
-{baked_decl}const inFlight = new Set();
+{baked_decl}// One capture per session across hot-reloaded plugin instances (T377).
+const shared = globalThis[Symbol.for("ai-brains-capture")] || {{ inFlight: new Set() }};
+globalThis[Symbol.for("ai-brains-capture")] = shared;
+const inFlight = shared.inFlight;
 
 async function unlinkQuiet(p) {{
   if (!p) return;
@@ -1033,44 +1038,65 @@ async function exportViaCli(sessionID) {{
   }});
 }}
 
-/** V2 events carry `data.sessionID` / `data.status.type`. */
-function isIdleEvent(event) {{
+/** Completion signals: idle/status/succeeded or a final step (`finish` stop).
+ *  OpenCode 2.4.2 did not emit `session.idle` on live runs; `session.execution.succeeded`
+ *  was observed but is not guaranteed. The reliable live signal is
+ *  `session.step.ended` with `finish:"stop"` (T377). */
+function isCompletionEvent(event) {{
   const type = String(event?.type || "").toLowerCase();
-  const statusType = event?.data?.status?.type;
+  const data = event?.data || {{}};
+  const statusType = data.status?.type;
+  const finish = data.finish ?? data.rawFinish;
   return (
     type === "session.idle" ||
+    type === "session.execution.succeeded" ||
     (type === "session.status" &&
-      String(statusType == null ? "" : statusType).toLowerCase() === "idle")
+      String(statusType == null ? "" : statusType).toLowerCase() === "idle") ||
+    (type === "session.step.ended" &&
+      String(finish == null ? "" : finish).toLowerCase() === "stop")
   );
 }}
 
-async function captureSession(ctx, sessionID) {{
+async function captureSession(ctx, sessionID, eventType) {{
   let messagesPath = null;
   let exportPath = null;
   try {{
     let parentID = null;
+    let directory = null;
     try {{
       const sess = await ctx.session.get({{ sessionID }});
       parentID = sess?.parentID ?? sess?.data?.parentID ?? null;
+      // T377: the session's own location is authoritative; ctx.location can be
+      // the server root (not the project worktree) in the shared service.
+      directory = sess?.location?.directory ?? sess?.data?.location?.directory ?? null;
     }} catch (_) {{
       // fail-closed child safety (AC21): skip ingest when parent lookup fails
       return;
     }}
     if (parentID) return;
 
-    const directory = ctx.location?.directory;
+    directory = directory || ctx.location?.directory;
     try {{
       const list = await ctx.session.context({{ sessionID }});
-      const exportDoc = {{
-        info: {{ id: sessionID, directory, worktree: directory }},
-        messages: Array.isArray(list) ? list : [],
-      }};
-      messagesPath = await writeTempExport(sessionID, exportDoc);
+      let messages = [];
+      let info = {{ id: sessionID, directory, worktree: directory }};
+      if (Array.isArray(list)) {{
+        messages = list;
+      }} else if (Array.isArray(list?.messages)) {{
+        messages = list.messages;
+        if (list.info) {{
+          info = {{ ...list.info, id: list.info.id || sessionID, directory, worktree: directory }};
+        }}
+      }}
+      // Empty/unknown context must fall through to the CLI export fallback.
+      if (messages.length > 0) {{
+        messagesPath = await writeTempExport(sessionID, {{ info, messages }});
+      }}
     }} catch (_) {{
       messagesPath = null;
     }}
 
-    // F12 hard: CLI export fallback (120s) if the SDK call failed
+    // F12 hard: CLI export fallback (120s) if the SDK call failed or returned no messages
     if (!messagesPath) {{
       exportPath = await exportViaCli(sessionID);
     }}
@@ -1083,7 +1109,7 @@ async function captureSession(ctx, sessionID) {{
       parentId: parentID || undefined,
       messagesPath: messagesPath || undefined,
       exportPath: exportPath || undefined,
-      event: "session.idle",
+      event: eventType || "session.idle",
     }};
 
     const {{ spawn }} = await import("node:child_process");
@@ -1117,13 +1143,13 @@ async function captureSession(ctx, sessionID) {{
 }}
 
 async function handleEvent(ctx, event) {{
-  if (!isIdleEvent(event)) return;
+  if (!isCompletionEvent(event)) return;
   const sessionID = event?.data?.sessionID || "";
   if (!sessionID) return;
   if (inFlight.has(sessionID)) return;
   inFlight.add(sessionID);
   try {{
-    await captureSession(ctx, sessionID);
+    await captureSession(ctx, sessionID, event?.type);
   }} finally {{
     inFlight.delete(sessionID);
   }}
@@ -1135,10 +1161,8 @@ export default {{
     const controller = new AbortController();
     void (async () => {{
       try {{
-        const stream = ctx.event.subscribe({{
-          types: ["session.idle", "session.status"],
-          signal: controller.signal,
-        }});
+        // T377: no `types` filter - 2.4.2's filter hid `session.step.ended`.
+        const stream = ctx.event.subscribe({{ signal: controller.signal }});
         for await (const event of stream) {{
           try {{
             await handleEvent(ctx, event);
@@ -2166,6 +2190,22 @@ mod tests {
         assert!(raw.contains("session.idle"));
         assert!(raw.contains("session.status"));
         assert!(raw.contains("statusType"));
+        // T377: 2.4.2 completion arrives as session.step.ended finish=stop.
+        assert!(raw.contains("session.step.ended"));
+        assert!(raw.contains("rawFinish"));
+        assert!(raw.contains("session.execution.succeeded"));
+        assert!(raw.contains("isCompletionEvent"));
+        assert!(raw.contains("list.messages"));
+        // T377 live: bind from the session location, not the server-root ctx.location.
+        assert!(raw.contains("sess?.location?.directory"));
+        assert!(raw.contains("directory = directory || ctx.location?.directory"));
+        // T377 live: hot-reloaded plugin instances share one in-flight guard.
+        assert!(raw.contains(r#"Symbol.for("ai-brains-capture")"#));
+        assert!(raw.contains("const inFlight = shared.inFlight"));
+        assert!(
+            !raw.contains("types: ["),
+            "T377: no event-type filter; it hid step events live"
+        );
         // T375: OpenCode 2.x plugin contract.
         assert!(raw.contains(r#"id: "ai-brains-capture""#));
         assert!(raw.contains("async setup(ctx)"));
