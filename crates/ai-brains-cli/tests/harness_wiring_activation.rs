@@ -485,6 +485,160 @@ fn harness_wiring_activation__agy_yes__merges_foreign_and_idempotent() {
     );
 }
 
+/// T376: status compares the recorded AGY command; a tampered hook is `partial`
+/// with the reinstall next action, and reinstall restores `ok`.
+#[test]
+fn harness_wiring_activation__agy_status__tampered_command__partial_then_reinstall_ok() {
+    let case = harness_case();
+    let home = case.home();
+    // Create the CLI home so install stages both managed hook files.
+    std::fs::create_dir_all(home.join(".gemini").join("antigravity-cli")).expect("cli home");
+    let out = harness_cmd(&case)
+        .args(["harness", "install", "--harness", "agy", "--yes"])
+        .output()
+        .expect("agy --yes");
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+
+    let prefs_path = home.join(".ai-brains").join("harness_hooks.json");
+    let prefs: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&prefs_path).expect("prefs"))
+            .expect("prefs json");
+    let recorded = prefs["harnesses"]["agy"]["command"]
+        .as_str()
+        .expect("recorded AGY command")
+        .to_string();
+
+    let hooks_path = home.join(".gemini").join("config").join("hooks.json");
+    let hooks: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_path).expect("hooks"))
+            .expect("hooks json");
+    assert_eq!(
+        hooks["ai-brains-capture"]["Stop"][0]["command"]
+            .as_str()
+            .expect("hook command"),
+        recorded,
+        "recorded command must equal the emitted IDE command"
+    );
+    let bundle_path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("plugins")
+        .join("ai-brains-capture")
+        .join("hooks.json");
+    let bundle: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bundle_path).expect("bundle hooks"))
+            .expect("bundle json");
+    assert_eq!(
+        bundle["ai-brains-capture"]["Stop"][0]["command"]
+            .as_str()
+            .expect("bundle command"),
+        recorded,
+        "recorded command must equal the emitted bundle command"
+    );
+
+    let agy_row = |stdout: &[u8]| -> serde_json::Value {
+        let report: serde_json::Value = serde_json::from_slice(stdout).expect("status json");
+        report["harnesses"]
+            .as_array()
+            .expect("harnesses")
+            .iter()
+            .find(|h| h["id"] == "agy")
+            .expect("agy row")
+            .clone()
+    };
+    let status = harness_cmd(&case)
+        .args(["harness", "status", "--format", "json"])
+        .output()
+        .expect("status");
+    let row = agy_row(&status.stdout);
+    assert_eq!(row["wiring"], "ok", "{row}");
+    assert_eq!(row["next_action"], "none", "{row}");
+
+    // Tamper the on-disk IDE command only.
+    let mut tampered = hooks;
+    tampered["ai-brains-capture"]["Stop"][0]["command"] =
+        serde_json::Value::String("powershell.exe -File C:\\tampered\\agy-stop.ps1".into());
+    std::fs::write(
+        &hooks_path,
+        serde_json::to_string_pretty(&tampered).expect("serialize"),
+    )
+    .expect("write tampered");
+
+    let status = harness_cmd(&case)
+        .args(["harness", "status", "--format", "json"])
+        .output()
+        .expect("status after tamper");
+    let row = agy_row(&status.stdout);
+    assert_eq!(row["wiring"], "partial", "{row}");
+    assert!(
+        row["next_action"]
+            .as_str()
+            .expect("next")
+            .contains("ai-brains harness install --harness agy --dry-run"),
+        "{row}"
+    );
+
+    let out = harness_cmd(&case)
+        .args(["harness", "install", "--harness", "agy", "--yes"])
+        .output()
+        .expect("agy reinstall");
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let repaired: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_path).expect("hooks"))
+            .expect("hooks json");
+    assert_eq!(
+        repaired["ai-brains-capture"]["Stop"][0]["command"]
+            .as_str()
+            .expect("repaired command"),
+        recorded,
+        "reinstall restores the recorded command"
+    );
+    let status = harness_cmd(&case)
+        .args(["harness", "status", "--format", "json"])
+        .output()
+        .expect("status after reinstall");
+    let row = agy_row(&status.stdout);
+    assert_eq!(row["wiring"], "ok", "{row}");
+
+    // Tamper the CLI bundle command only; the IDE command stays correct.
+    let mut tampered_bundle = bundle;
+    tampered_bundle["ai-brains-capture"]["Stop"][0]["command"] =
+        serde_json::Value::String("powershell.exe -File C:\\tampered\\bundle.ps1".into());
+    std::fs::write(
+        &bundle_path,
+        serde_json::to_string_pretty(&tampered_bundle).expect("serialize"),
+    )
+    .expect("write tampered bundle");
+    let status = harness_cmd(&case)
+        .args(["harness", "status", "--format", "json"])
+        .output()
+        .expect("status after bundle tamper");
+    let row = agy_row(&status.stdout);
+    assert_eq!(row["wiring"], "partial", "{row}");
+
+    let out = harness_cmd(&case)
+        .args(["harness", "install", "--harness", "agy", "--yes"])
+        .output()
+        .expect("agy reinstall after bundle tamper");
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let repaired_bundle: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bundle_path).expect("bundle hooks"))
+            .expect("bundle json");
+    assert_eq!(
+        repaired_bundle["ai-brains-capture"]["Stop"][0]["command"]
+            .as_str()
+            .expect("repaired bundle command"),
+        recorded,
+        "reinstall restores the bundle command"
+    );
+    let status = harness_cmd(&case)
+        .args(["harness", "status", "--format", "json"])
+        .output()
+        .expect("status after bundle reinstall");
+    let row = agy_row(&status.stdout);
+    assert_eq!(row["wiring"], "ok", "{row}");
+}
+
 /// T374 F11 migration: corrupt AGY IDE hooks are refused with bytes unchanged and
 /// no wrapper written (moved from a temp-root-dependent install.rs unit).
 #[test]

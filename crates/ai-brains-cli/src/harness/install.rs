@@ -428,7 +428,8 @@ pub fn install_agy(home: &Path, dry_run: bool) -> Result<InstallOutcome, String>
     let mut prefs = load_prefs(home);
     let now = chrono::Utc::now().to_rfc3339();
     let ver = env!("CARGO_PKG_VERSION");
-    prefs.mark_installed(HarnessId::Agy, now, ver);
+    // T376: record the exact command so status can detect on-disk drift.
+    prefs.mark_installed_with_command(HarnessId::Agy, now, ver, plan.command_line.clone());
     save_prefs(home, &prefs)?;
 
     Ok(InstallOutcome::Installed { plan })
@@ -2025,7 +2026,12 @@ mod tests {
         let wrapper = agy_wrapper_path(home);
         atomic_write_str(&wrapper, "seed wrapper").unwrap();
         let mut prefs = HarnessHookPrefs::default();
-        prefs.mark_installed(HarnessId::Agy, "2026-01-01T00:00:00Z", "test");
+        prefs.mark_installed_with_command(
+            HarnessId::Agy,
+            "2026-01-01T00:00:00Z",
+            "test",
+            "powershell.exe -File C:\\seed\\agy-stop.ps1",
+        );
         save_prefs(home, &prefs).expect("seed prefs");
 
         let out = uninstall_agy(home, false).expect("uninstall");
@@ -2038,6 +2044,10 @@ mod tests {
         assert!(!agy_wrapper_path(home).exists());
         let prefs = load_prefs(home);
         assert!(prefs.entry(HarnessId::Agy).unwrap().installed_at.is_none());
+        assert!(
+            prefs.entry(HarnessId::Agy).unwrap().command.is_none(),
+            "T376 uninstall must clear the recorded command"
+        );
         assert_eq!(
             prefs.entry(HarnessId::Agy).unwrap().last_status.as_deref(),
             Some("uninstalled")
