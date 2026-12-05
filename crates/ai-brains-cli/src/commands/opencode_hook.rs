@@ -1,4 +1,4 @@
-//! `ai-brains opencode-hook` — live session.idle capture from OpenCode (T238).
+//! `ai-brains opencode-hook` - live completion-event capture from OpenCode (T238).
 
 use crate::context::{AppContext, StoreSink};
 use ai_brains_adapters::opencode::{
@@ -187,34 +187,55 @@ pub fn run(ctx: &AppContext, payload_json: &str) -> Result<(), Box<dyn std::erro
 fn load_turns(
     payload: &OpenCodeHookPayload,
 ) -> Result<Vec<ai_brains_adapters::OpenCodeIngestTurn>, Box<dyn std::error::Error>> {
-    // Prefer messagesPath (SDK messages dump) then exportPath
-    for key in [
-        payload.messages_path.as_deref(),
-        payload.export_path.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let t = key.trim();
-        if t.is_empty() {
+    load_turns_with(payload, |sid| {
+        export_session_via_cli(sid).map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+    })
+}
+
+/// Resolve turns from the supplied files, then the CLI export fallback.
+///
+/// T377 review: a non-empty raw context can still be *semantically* empty because
+/// the adapter filters tool/reasoning-only records. An `exportPath` is already the
+/// CLI result, so an empty one is final; an empty `messagesPath` must fall through
+/// to `opencode session export` instead of silently ingesting nothing.
+fn load_turns_with<F>(
+    payload: &OpenCodeHookPayload,
+    cli_export: F,
+) -> Result<Vec<ai_brains_adapters::OpenCodeIngestTurn>, Box<dyn std::error::Error>>
+where
+    F: Fn(&str) -> Result<Vec<ai_brains_adapters::OpenCodeIngestTurn>, Box<dyn std::error::Error>>,
+{
+    // Prefer messagesPath (SDK messages dump) then exportPath.
+    for (key, from_cli_export) in [
+        (payload.messages_path.as_deref(), false),
+        (payload.export_path.as_deref(), true),
+    ] {
+        let Some(raw) = key else { continue };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let p = PathBuf::from(t);
-        if p.is_file() {
-            return Ok(parse_export_file(&p)?);
+        let mut path = PathBuf::from(trimmed);
+        if !path.is_file()
+            && let Ok(norm) = ai_brains_path::normalize_project_path(trimmed)
+        {
+            path = PathBuf::from(norm.canonical());
         }
-        // Normalize attempt
-        if let Ok(norm) = ai_brains_path::normalize_project_path(t) {
-            let p = PathBuf::from(norm.canonical());
-            if p.is_file() {
-                return Ok(parse_export_file(&p)?);
-            }
+        if !path.is_file() {
+            continue;
+        }
+        let turns = parse_export_file(&path)?;
+        if !turns.is_empty() {
+            return Ok(turns);
+        }
+        if from_cli_export {
+            return Ok(turns);
         }
     }
-    // F12: when plugin could not supply a path, try CLI export (120s, fail-open).
+    // F12: when no usable path exists, try CLI export (120s, fail-open).
     let sid = payload.session_id.trim();
     if !sid.is_empty() {
-        match export_session_via_cli(sid) {
+        match cli_export(sid) {
             Ok(turns) if !turns.is_empty() => {
                 eprintln!(
                     "[ai-brains-opencode] F12 CLI export fallback for session {sid} ({} turns)",
@@ -274,4 +295,147 @@ fn ensure_or_create_project(
     }))?;
     event_store.append_event(&alias_ev)?;
     Ok(project_id)
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, non_snake_case)]
+mod tests {
+    use super::*;
+    use ai_brains_adapters::{IngestRole, IngestableTurn, OpenCodeIngestTurn};
+    use std::cell::Cell;
+
+    fn sample_turn(role: IngestRole, content: &str) -> OpenCodeIngestTurn {
+        OpenCodeIngestTurn {
+            turn: IngestableTurn {
+                role,
+                content: content.to_string(),
+                source_ts: None,
+            },
+            msg_id: None,
+        }
+    }
+
+    fn payload(messages_path: Option<&str>, export_path: Option<&str>) -> OpenCodeHookPayload {
+        OpenCodeHookPayload {
+            session_id: "ses_t377".to_string(),
+            directory: None,
+            worktree: None,
+            project_hash: None,
+            parent_id: None,
+            export_path: export_path.map(str::to_string),
+            messages_path: messages_path.map(str::to_string),
+            event: None,
+        }
+    }
+
+    fn write_json(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write fixture");
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn load_turns__tool_only_messages_file__falls_back_to_cli() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let messages = write_json(
+            dir.path(),
+            "messages.json",
+            r#"[{"role":"tool","text":"shell output"}]"#,
+        );
+        let called = Cell::new(false);
+        let turns = load_turns_with(&payload(Some(&messages), None), |sid| {
+            called.set(true);
+            assert_eq!(sid, "ses_t377");
+            Ok(vec![
+                sample_turn(IngestRole::User, "fallback user"),
+                sample_turn(IngestRole::Assistant, "fallback assistant"),
+            ])
+        })
+        .expect("load turns");
+        assert!(
+            called.get(),
+            "semantically empty messages file must force the CLI export fallback"
+        );
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].turn.content, "fallback user");
+    }
+
+    #[test]
+    fn load_turns__messages_file_with_turns__skips_cli() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let messages = write_json(
+            dir.path(),
+            "messages.json",
+            r#"[{"role":"user","text":"hello"}]"#,
+        );
+        let called = Cell::new(false);
+        let turns = load_turns_with(&payload(Some(&messages), None), |_| {
+            called.set(true);
+            Ok(vec![sample_turn(IngestRole::User, "wrong")])
+        })
+        .expect("load turns");
+        assert!(
+            !called.get(),
+            "usable messages file must not run the CLI export fallback"
+        );
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].turn.content, "hello");
+    }
+
+    #[test]
+    fn load_turns__empty_messages_with_export_path__uses_export() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let messages = write_json(
+            dir.path(),
+            "messages.json",
+            r#"[{"role":"tool","text":"x"}]"#,
+        );
+        let export = write_json(
+            dir.path(),
+            "export.json",
+            r#"[{"role":"assistant","text":"exported"}]"#,
+        );
+        let called = Cell::new(false);
+        let turns = load_turns_with(&payload(Some(&messages), Some(&export)), |_| {
+            called.set(true);
+            Ok(vec![sample_turn(IngestRole::User, "wrong")])
+        })
+        .expect("load turns");
+        assert!(
+            !called.get(),
+            "a supplied export file must be used before the CLI"
+        );
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].turn.content, "exported");
+    }
+
+    #[test]
+    fn load_turns__empty_export_path__no_cli_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let export = write_json(dir.path(), "export.json", "[]");
+        let called = Cell::new(false);
+        let turns = load_turns_with(&payload(None, Some(&export)), |_| {
+            called.set(true);
+            Ok(vec![sample_turn(IngestRole::User, "wrong")])
+        })
+        .expect("load turns");
+        assert!(
+            !called.get(),
+            "an empty exportPath is already the CLI result; do not retry"
+        );
+        assert!(turns.is_empty());
+    }
+
+    #[test]
+    fn load_turns__no_paths__uses_cli() {
+        let called = Cell::new(false);
+        let turns = load_turns_with(&payload(None, None), |_| {
+            called.set(true);
+            Ok(vec![sample_turn(IngestRole::Assistant, "cli fallback")])
+        })
+        .expect("load turns");
+        assert!(called.get());
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].turn.content, "cli fallback");
+    }
 }

@@ -145,7 +145,7 @@ ai-brains harness reset-decline --harness all
 |---------|--------|---------------|
 | grok | PATH `grok` or `~/.grok` | **Yes (T237)** — Stop+SessionEnd → wrapper (**empty** stdout) → `grok-hook` |
 | agy | PATH `agy` or `~/.gemini/...` | **Yes** — Stop → wrapper (allow-stop JSON stdout) → `agy-hook` |
-| opencode | PATH / `~/.config/opencode` (or `OPENCODE_CONFIG_DIR`) | **Yes (T238)** — managed plugin `session.idle` **or** idle `session.status` → `opencode-hook` |
+| opencode | PATH / `~/.config/opencode` (or `OPENCODE_CONFIG_DIR`) | **Yes (T238)** — managed plugin `session.step.ended` `finish=stop` / `session.idle` / idle `session.status` → `opencode-hook` |
 | claude | PATH / `~/.claude` | **Yes (T253)** — UPS+Stop+SessionEnd → wrapper (empty Stop stdout) → `claude-hook`. No SessionStart injection. |
 | codex | PATH / `~/.codex` | **Yes (T253)** — UPS+Stop → wrapper (`{"continue":true}`) → `codex-hook`. Feature key **`hooks`** (not `codex_hooks`). After install run Codex `/hooks` and trust `ai-brains-capture`. |
 
@@ -162,7 +162,7 @@ ai-brains grok-import --days 30 --force
 
 **Grok session layout:** `~/.grok/sessions/<percent-encoded-cwd>/<sessionId>/chat_history.jsonl` (+ sibling `summary.json` for bind). Never ingest `updates.jsonl`. User rows kept only when content has non-empty `<user_query>`/`<USER_REQUEST>` body; subagent/worktree sessions skipped by default.
 
-OpenCode writer creates `%USERPROFILE%\.config\opencode\plugins\ai-brains-capture.js` (or `$env:OPENCODE_CONFIG_DIR\plugins\`). Marker must be on the **first non-empty line** (`// AI-Brains managed (T238)` — do not bump the marker). **OpenCode 2.x** requires a default export definition `{ id: "ai-brains-capture", async setup(ctx) }`; a plain `export default function` fails to load. **Never** rewrites `opencode.json(c)`; **never** deletes foreign plugins; refuse overwrite of same-name file without our header marker. Plugin dual-subscribe through `ctx.event.subscribe`: `session.idle` **or** `session.status` with `status.type == "idle"` (exact; no aliases). `session.idle` is **not** deprecated — dual-subscribe is resilience. Then `ctx.session.get` (fail-closed skip if get throws; parentID skip) → shared in-flight guard → `ctx.session.context` temp export → `ai-brains opencode-hook` (baked exe path, PATH fallback) → **unlink temp files**. CLI fallback is `opencode session export <id>` (120s). Fail-open into OpenCode (never throw). Batch backstop does not require the plugin.
+OpenCode writer creates `%USERPROFILE%\.config\opencode\plugins\ai-brains-capture.js` (or `$env:OPENCODE_CONFIG_DIR\plugins\`). Marker must be on the **first non-empty line** (`// AI-Brains managed (T238)` — do not bump the marker). **OpenCode 2.x** requires a default export definition `{ id: "ai-brains-capture", async setup(ctx) }`; a plain `export default function` fails to load. **Never** rewrites `opencode.json(c)`; **never** deletes foreign plugins; refuse overwrite of same-name file without our header marker. Plugin dual-subscribe through `ctx.event.subscribe`: `session.idle` **or** `session.status` with `status.type == "idle"` (exact; no aliases). `session.idle` was not observed on 2.4.2 live runs - dual-subscribe is resilience. **T377:** the reliable live signal is `session.step.ended` with `finish`/`rawFinish` `"stop"`; the plugin subscribes without a `types` filter and normalizes `ctx.session.context`, forcing the CLI export fallback on empty or semantically empty context. Then `ctx.session.get` (fail-closed skip if get throws; parentID skip) → shared in-flight guard → `ctx.session.context` temp export → `ai-brains opencode-hook` (baked exe path, PATH fallback) → **unlink temp files**. CLI fallback is `opencode session export <id>` (120s). Fail-open into OpenCode (never throw). Batch backstop does not require the plugin.
 
 ```powershell
 ai-brains harness install --harness opencode --dry-run
@@ -194,7 +194,7 @@ ai-brains grok-hook --schema
 `historyPath` may be empty — Rust resolves via `GROK_HOME`/`~/.grok` + percent-encode + `.cwd` + `summary.info.id` fallbacks. Diagnostics on **stderr**. Env `AI_BRAINS_PROJECT_ID` only when project is `grok-unbound`/empty.
 
 ### `opencode` Hook
-Real-time capture from the OpenCode managed plugin (`session.idle` **or** idle `session.status`):
+Real-time capture from the OpenCode managed plugin (`session.step.ended` `finish=stop`, `session.idle`, or idle `session.status`):
 ```powershell
 ai-brains opencode-hook --payload '{"sessionId":"ses_abc","directory":"C:\\dev\\AI-Brains","worktree":"C:\\dev\\AI-Brains","messagesPath":"C:\\Temp\\oc.json","event":"session.idle"}'
 ai-brains opencode-hook --schema
@@ -1112,7 +1112,7 @@ If the graph features are missing on Windows, verify that the `graph` feature wa
 | Import Antigravity | `ai-brains antigravity-import --days 30` (incremental scan) |
 | Grok Capture Hook | `ai-brains grok-hook --payload "{...}"` (Stop/SessionEnd wrapper) |
 | Import Grok | `ai-brains grok-import --days 30` (chat_history scan; never updates.jsonl) |
-| OpenCode Capture Hook | `ai-brains opencode-hook --payload "{...}"` (plugin session.idle) |
+| OpenCode Capture Hook | `ai-brains opencode-hook --payload "{...}"` (plugin completion event) |
 | Import OpenCode | `ai-brains opencode-import --days 7` (list+export; never opencode.db) |
 | Nightly Sweep | `ai-brains nightly` (summarization + graph + bridge) |
 | Schedule Nightly | `ai-brains nightly --schedule --start-time "03:00"` |

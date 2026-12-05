@@ -37,7 +37,7 @@
     },
     "event": {
       "type": "string",
-      "description": "Optional plugin event name (session.idle)."
+      "description": "Optional plugin event name that triggered capture (for example session.step.ended, session.idle, or session.execution.succeeded)."
     }
   },
   "examples": [
@@ -46,7 +46,7 @@
       "directory": "C:\\dev\\AI-Brains",
       "worktree": "C:\\dev\\AI-Brains",
       "messagesPath": "C:\\Users\\<user>\\AppData\\Local\\Temp\\oc-export.json",
-      "event": "session.idle"
+      "event": "session.step.ended"
     }
   ]
 }

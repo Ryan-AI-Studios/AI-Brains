@@ -168,7 +168,7 @@ pub fn run_install(opts: HarnessInstallOptions) -> GovernedResult {
                         }
                         HarnessId::Opencode => {
                             println!(
-                                "  note: managed plugin session.idle or session.status idle → opencode-hook (no opencode.json rewrite)"
+                                "  note: managed plugin session.step.ended finish=stop / session.idle / session.status idle → opencode-hook (no opencode.json rewrite)"
                             );
                         }
                         HarnessId::Claude => println!(
@@ -212,7 +212,7 @@ pub fn run_install(opts: HarnessInstallOptions) -> GovernedResult {
                         }
                         HarnessId::Opencode => {
                             println!(
-                                "  note: message-only capture via session.idle plugin → opencode-hook (child sessions skipped)"
+                                "  note: message-only capture via OpenCode completion plugin → opencode-hook (child sessions skipped)"
                             );
                         }
                         HarnessId::Claude => {
