@@ -491,6 +491,8 @@ fn harness_wiring_activation__agy_yes__merges_foreign_and_idempotent() {
 fn harness_wiring_activation__agy_status__tampered_command__partial_then_reinstall_ok() {
     let case = harness_case();
     let home = case.home();
+    // Create the CLI home so install stages both managed hook files.
+    std::fs::create_dir_all(home.join(".gemini").join("antigravity-cli")).expect("cli home");
     let out = harness_cmd(&case)
         .args(["harness", "install", "--harness", "agy", "--yes"])
         .output()
@@ -516,6 +518,22 @@ fn harness_wiring_activation__agy_status__tampered_command__partial_then_reinsta
             .expect("hook command"),
         recorded,
         "recorded command must equal the emitted IDE command"
+    );
+    let bundle_path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("plugins")
+        .join("ai-brains-capture")
+        .join("hooks.json");
+    let bundle: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bundle_path).expect("bundle hooks"))
+            .expect("bundle json");
+    assert_eq!(
+        bundle["ai-brains-capture"]["Stop"][0]["command"]
+            .as_str()
+            .expect("bundle command"),
+        recorded,
+        "recorded command must equal the emitted bundle command"
     );
 
     let agy_row = |stdout: &[u8]| -> serde_json::Value {
@@ -579,6 +597,44 @@ fn harness_wiring_activation__agy_status__tampered_command__partial_then_reinsta
         .args(["harness", "status", "--format", "json"])
         .output()
         .expect("status after reinstall");
+    let row = agy_row(&status.stdout);
+    assert_eq!(row["wiring"], "ok", "{row}");
+
+    // Tamper the CLI bundle command only; the IDE command stays correct.
+    let mut tampered_bundle = bundle;
+    tampered_bundle["ai-brains-capture"]["Stop"][0]["command"] =
+        serde_json::Value::String("powershell.exe -File C:\\tampered\\bundle.ps1".into());
+    std::fs::write(
+        &bundle_path,
+        serde_json::to_string_pretty(&tampered_bundle).expect("serialize"),
+    )
+    .expect("write tampered bundle");
+    let status = harness_cmd(&case)
+        .args(["harness", "status", "--format", "json"])
+        .output()
+        .expect("status after bundle tamper");
+    let row = agy_row(&status.stdout);
+    assert_eq!(row["wiring"], "partial", "{row}");
+
+    let out = harness_cmd(&case)
+        .args(["harness", "install", "--harness", "agy", "--yes"])
+        .output()
+        .expect("agy reinstall after bundle tamper");
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let repaired_bundle: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bundle_path).expect("bundle hooks"))
+            .expect("bundle json");
+    assert_eq!(
+        repaired_bundle["ai-brains-capture"]["Stop"][0]["command"]
+            .as_str()
+            .expect("repaired bundle command"),
+        recorded,
+        "reinstall restores the bundle command"
+    );
+    let status = harness_cmd(&case)
+        .args(["harness", "status", "--format", "json"])
+        .output()
+        .expect("status after bundle reinstall");
     let row = agy_row(&status.stdout);
     assert_eq!(row["wiring"], "ok", "{row}");
 }

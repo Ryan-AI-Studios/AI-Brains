@@ -118,7 +118,7 @@ fn probe_agy(home: &Path) -> WiringStatus {
 
     let mut ide_unknown = false;
     let mut ide_present = false;
-    let mut ide_command: Option<String> = None;
+    let mut ide_commands: Option<Vec<Option<String>>> = None;
     let ide = super::install::agy_ide_hooks_path(home);
     if ide.is_file() {
         match std::fs::read_to_string(&ide) {
@@ -126,7 +126,7 @@ fn probe_agy(home: &Path) -> WiringStatus {
                 Ok(v) => {
                     if v.get(super::prefs::MANAGED_KEY).is_some() {
                         ide_present = true;
-                        ide_command = agy_managed_stop_command(&v).map(str::to_string);
+                        ide_commands = agy_managed_stop_commands(&v);
                     }
                 }
                 Err(_) => ide_unknown = true,
@@ -134,16 +134,22 @@ fn probe_agy(home: &Path) -> WiringStatus {
             Err(_) => ide_unknown = true,
         }
     }
-    let (bundle_present, bundle_command) = agy_cli_plugin_bundle_state(home);
+    let bundle = agy_cli_plugin_bundle_state(home);
 
     if let Some(expected) = recorded {
-        if ide_present && ide_command.as_deref() != Some(expected.as_str()) {
+        if ide_present && !agy_commands_match(&ide_commands, &expected) {
             return WiringStatus::Partial;
         }
-        if bundle_present && bundle_command.as_deref() != Some(expected.as_str()) {
-            return WiringStatus::Partial;
+        match &bundle {
+            AgyBundleState::ManifestWithoutHooks => return WiringStatus::Partial,
+            AgyBundleState::Present(commands) => {
+                if !agy_commands_match(commands, &expected) {
+                    return WiringStatus::Partial;
+                }
+            }
+            AgyBundleState::Absent => {}
         }
-        if ide_present || bundle_present {
+        if ide_present || matches!(bundle, AgyBundleState::Present(_)) {
             return WiringStatus::Ok;
         }
         return if ide_unknown {
@@ -154,7 +160,7 @@ fn probe_agy(home: &Path) -> WiringStatus {
     }
 
     // Legacy prefs without a recorded command: preserve presence-only behavior.
-    if ide_present || bundle_present {
+    if ide_present || matches!(bundle, AgyBundleState::Present(_)) {
         return WiringStatus::Ok;
     }
     if ide_unknown {
@@ -163,26 +169,60 @@ fn probe_agy(home: &Path) -> WiringStatus {
     WiringStatus::Missing
 }
 
-/// Extract the managed AGY Stop command from a hooks JSON document (T376).
-fn agy_managed_stop_command(v: &serde_json::Value) -> Option<&str> {
-    v.get(super::prefs::MANAGED_KEY)
-        .and_then(|managed| managed.get("Stop"))
-        .and_then(|stop| stop.as_array())
-        .and_then(|handlers| handlers.first())
-        .and_then(|handler| handler.get("command"))
-        .and_then(|command| command.as_str())
+/// All managed AGY Stop handler commands from a hooks JSON document (T376).
+///
+/// `Some([])` means the managed key exists with an empty Stop array; `None` means
+/// the managed key/Stop array is absent. A handler without a string `command`
+/// yields `Some(None)` so drift checks can reject partially written files.
+fn agy_managed_stop_commands(v: &serde_json::Value) -> Option<Vec<Option<String>>> {
+    let stop = v.get(super::prefs::MANAGED_KEY)?.get("Stop")?.as_array()?;
+    Some(
+        stop.iter()
+            .map(|handler| {
+                handler
+                    .get("command")
+                    .and_then(|command| command.as_str())
+                    .map(str::to_string)
+            })
+            .collect(),
+    )
 }
 
-/// Documented CLI bundle: plugin name + hooks file, plus the managed Stop command
-/// when present (T376 uses the command for drift detection).
-fn agy_cli_plugin_bundle_state(home: &Path) -> (bool, Option<String>) {
+/// True only when every managed Stop handler exists and equals the recorded command.
+fn agy_commands_match(commands: &Option<Vec<Option<String>>>, expected: &str) -> bool {
+    match commands {
+        Some(list) => {
+            !list.is_empty()
+                && list
+                    .iter()
+                    .all(|command| command.as_deref() == Some(expected))
+        }
+        None => false,
+    }
+}
+
+/// Documented CLI bundle state for T376 truthfulness.
+#[derive(Debug)]
+enum AgyBundleState {
+    /// No managed manifest (or a foreign plugin name).
+    Absent,
+    /// Managed manifest exists but `hooks.json` is missing: drift when a command
+    /// was recorded, absent for legacy presence-only probing.
+    ManifestWithoutHooks,
+    /// Manifest + hooks file exist; the inner value is the managed Stop commands
+    /// (`None` when hooks are unreadable/invalid or lack the managed key).
+    Present(Option<Vec<Option<String>>>),
+}
+
+/// Documented CLI bundle: plugin name + hooks file, plus managed Stop commands.
+fn agy_cli_plugin_bundle_state(home: &Path) -> AgyBundleState {
     let Some(dir) = super::install::agy_cli_plugin_dir(home) else {
-        return (false, None);
+        return AgyBundleState::Absent;
     };
     let plugin_json = dir.join("plugin.json");
     let hooks_json = dir.join("hooks.json");
-    if !plugin_json.is_file() || !hooks_json.is_file() {
-        return (false, None);
+    if !plugin_json.is_file() {
+        return AgyBundleState::Absent;
     }
     let plugin_ok = match std::fs::read_to_string(&plugin_json) {
         Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
@@ -195,13 +235,16 @@ fn agy_cli_plugin_bundle_state(home: &Path) -> (bool, Option<String>) {
         Err(_) => false,
     };
     if !plugin_ok {
-        return (false, None);
+        return AgyBundleState::Absent;
     }
-    let command = std::fs::read_to_string(&hooks_json)
+    if !hooks_json.is_file() {
+        return AgyBundleState::ManifestWithoutHooks;
+    }
+    let commands = std::fs::read_to_string(&hooks_json)
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| agy_managed_stop_command(&v).map(str::to_string));
-    (true, command)
+        .and_then(|v| agy_managed_stop_commands(&v));
+    AgyBundleState::Present(commands)
 }
 
 fn probe_opencode(home: &Path) -> WiringStatus {
@@ -637,9 +680,94 @@ mod tests {
     }
 
     #[test]
+    fn probe_agy__recorded_command_extra_drifted_handler__partial() {
+        let dir = tempdir().expect("tempdir");
+        let home = dir.path();
+        let expected = r"powershell.exe -File C:\hooks\agy-stop.ps1";
+        seed_agy_prefs(home, Some(expected));
+        let hooks = home.join(".gemini").join("config").join("hooks.json");
+        std::fs::create_dir_all(hooks.parent().expect("parent")).expect("mkdir");
+        let body = serde_json::json!({
+            "ai-brains-capture": {"Stop": [
+                {"command": expected},
+                {"command": "powershell.exe -File C:\\other\\agy-stop.ps1"}
+            ]}
+        });
+        std::fs::write(&hooks, serde_json::to_string(&body).expect("json")).expect("write");
+        assert_eq!(
+            probe_wiring(HarnessId::Agy, home, true),
+            WiringStatus::Partial
+        );
+    }
+
+    #[test]
+    fn probe_agy__recorded_command_manifest_without_hooks__partial() {
+        let dir = tempdir().expect("tempdir");
+        let home = dir.path();
+        let expected = r"powershell.exe -File C:\hooks\agy-stop.ps1";
+        seed_agy_prefs(home, Some(expected));
+        let bundle = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("plugins")
+            .join("ai-brains-capture");
+        std::fs::create_dir_all(&bundle).expect("mkdir");
+        std::fs::write(
+            bundle.join("plugin.json"),
+            br#"{"name":"ai-brains-capture"}"#,
+        )
+        .expect("plugin");
+        assert_eq!(
+            probe_wiring(HarnessId::Agy, home, true),
+            WiringStatus::Partial
+        );
+    }
+
+    #[test]
+    fn probe_agy__recorded_command_manifest_without_hooks_legacy__missing() {
+        let dir = tempdir().expect("tempdir");
+        let home = dir.path();
+        let bundle = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("plugins")
+            .join("ai-brains-capture");
+        std::fs::create_dir_all(&bundle).expect("mkdir");
+        std::fs::write(
+            bundle.join("plugin.json"),
+            br#"{"name":"ai-brains-capture"}"#,
+        )
+        .expect("plugin");
+        assert_eq!(
+            probe_wiring(HarnessId::Agy, home, true),
+            WiringStatus::Missing
+        );
+    }
+
+    #[test]
+    fn probe_agy__recorded_command_malformed_handler__partial() {
+        let dir = tempdir().expect("tempdir");
+        let home = dir.path();
+        let expected = r"powershell.exe -File C:\hooks\agy-stop.ps1";
+        seed_agy_prefs(home, Some(expected));
+        let hooks = home.join(".gemini").join("config").join("hooks.json");
+        std::fs::create_dir_all(hooks.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &hooks,
+            br#"{"ai-brains-capture":{"Stop":[{"type":"command"}]}}"#,
+        )
+        .expect("malformed handler");
+        assert_eq!(
+            probe_wiring(HarnessId::Agy, home, true),
+            WiringStatus::Partial
+        );
+    }
+
+    #[test]
     fn probe_agy__recorded_command_legacy_none__presence_ok() {
         let dir = tempdir().expect("tempdir");
         let home = dir.path();
+        seed_agy_prefs(home, None);
         seed_agy_ide(home, Some("anything"));
         assert_eq!(probe_wiring(HarnessId::Agy, home, true), WiringStatus::Ok);
     }
