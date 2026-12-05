@@ -6045,5 +6045,20 @@ P12 residual implemented 2026-08-01. Normative: `conductor/tracks/trackT186-herm
 |------|-------------|
 | Legacy plaintext `vault.db.plain-20260804104801` (59 MB) beside the live vault | **Residual (low)** - pre-existing, gitignored; delete after owner confirms no recovery need. |
 | `vault rebuild` does not swap files or start the daemon | **By design** - operator moves the rebuilt file with the daemon stopped; documented in `after_help`. |
-| OpenCode V2 live `session.idle` fire proof | **Residual (low)** - plugin loads with no error under 2.4.2; a full idle capture needs a live session. Hermetic V2 fixtures cover the ingest path. |
+| OpenCode V2 live `session.idle` fire proof | **Closed by T377** (2026-12-05) - live `opencode run` completion now captures via `session.step.ended finish=stop`; 2.4.2 did not emit `session.idle`. Hermetic V2 fixtures cover the ingest path. |
 | Ledgerful `bridge` commands are hidden but still callable in 0.2.19 | **Accepted** - verified live; no alternative surface for hotspots/ledger NDJSON. |
+
+### T374 closeout (2026-12-04)
+
+| Item | Disposition |
+|------|-------------|
+| T374-R1 unsupported profile paths (whitespace/metacharacter, e.g. `O'Brien`) | **Retained limitation** - bounded path policy refuses these profiles; relocate the profile or use a supported path. Re-trigger only with documented AGY quoting support or a separately authorized relocation design. |
+| T374-R3 emitted command absent from `harness_hooks.json` | **Closed by T376** (PR #318 squash `77edcca`, 2026-12-05): prefs records the emitted AGY command; status compares every managed IDE/bundle Stop handler and reports `partial` on drift. FEATURE TX `39cd75a3-4e3c-4b47-9301-7d948b22ecd6`. |
+| Windows PowerShell 5.1 native JSON argument quoting | **Fixed in T374** - wrapper escapes embedded quotes before `agy-hook`; locked by a wrapper-body test and live AC6 ingest. No residual. |
+
+### T377 residual (2026-12-05)
+
+| Item | Disposition |
+|------|-------------|
+| OpenCode loaded the managed plugin 5x in one server process during the live run; repeated completion events invoked the hook ~8x (one invocation exited 1). Ingest stayed idempotent (2 memories, not 10). | **Low/deferred (mitigated)** - the plugin now shares one in-flight guard across hot-reloaded instances in a process (`globalThis` symbol, T377 F7), so duplicate subscriptions no longer multiply captures. Sequential completion events and multiple server processes still rely on idempotent ingest (`msg_*` turn ids + max-turn delta). Re-trigger with a per-session completion latch or unique temp filenames if duplicate invocations become observable overhead. |
+| Plugin predicate/normalization is covered by static body-contract assertions, not a Bun/Node runtime test. | **Low/deferred** - CI has no OpenCode/Bun harness; the hook-side semantic-empty fallback has Rust unit tests. Re-trigger when a plugin runtime harness exists. |
